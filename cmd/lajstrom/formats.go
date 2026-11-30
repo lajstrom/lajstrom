@@ -6,6 +6,7 @@ package main
 import (
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/format"
+	_ "github.com/lajstrom/lajstrom/internal/format/conan"     // Conan 2 recipes and binary revisions.
 	_ "github.com/lajstrom/lajstrom/internal/format/deb"       // apt: .deb packages; Build and Validate, indexes, signing, pool and upload (#39, #40, #41, #42)
 	_ "github.com/lajstrom/lajstrom/internal/format/maven"     // maven: releases; Build and Validate (#52), deploy through sessions (#54), resolve (#55)
 	"github.com/lajstrom/lajstrom/internal/format/npm"         // npm: Build and Validate (#304), publish (#305), packuments and tarballs (#306), the CLI (#307, #308)

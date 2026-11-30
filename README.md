@@ -64,6 +64,10 @@ with the real clients (`test/e2e/`):
 | [OCI](docs/quickstart/oras.md) | `oras push`, `cosign sign` | `oras pull`, `crane`, `cosign verify` | the `/v2` API with its token flow, referrers; cosign is run by [test/e2e/cosign.sh](test/e2e/cosign.sh), not by the quick start |
 | [docker images](docs/quickstart/docker.md) | `docker push`, `docker buildx build --push`, `crane index append`, `cosign sign` | `docker pull`, `crane`, `cosign verify` | `oci` repos pass images through, multi-arch indexes included; roles and the audit of pushes; run by [test/e2e/docker.sh](test/e2e/docker.sh) |
 
+[Conan 2 hosted repositories](docs/quickstart/conan.md) additionally support recipe and binary
+revisions, upload, download, search and removal. Their optional real-client test lives in
+`internal/format/conan` and also checks reconstruction with `reindex`.
+
 Every format shares local users, personal access and deploy tokens, roles
 bound to repos, and an audit log ([docs/auth.md](docs/auth.md)).
 
