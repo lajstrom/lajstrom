@@ -186,6 +186,7 @@ type Type struct {
 // types is the type table: artifactType deb is protocol format apt (§1). A later type is added
 // here together with its plugin.
 var types = []Type{
+	{Name: "conan", Format: "conan", FileMediaTypes: []string{"application/vnd.lajstrom.conan.file.v1"}},
 	{Name: "raw", Format: "raw", FileMediaTypes: []string{MediaTypeRawFile}},
 	{
 		Name: "pypi", Format: "pypi", MetadataRequired: true,
