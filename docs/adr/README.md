@@ -85,4 +85,4 @@ request labelled `contract`. Typos and broken links may be fixed in place.
 | [0036](0036-the-master-key-in-a-kms.md) | The master key in a KMS: a data key wrapped by a symmetric KMS key, named by its id | proposed |
 | [0037](0037-asking-the-idp-again-about-each-login.md) | Asking the IdP again: each login's sealed refresh token, a refusal ends the login | proposed |
 | [0038](0038-telling-the-second-admin.md) | Telling the second admin: webhook events of a request's life, a count for admins | proposed |
-| [0039](0039-conan2-hosted-repositories.md) | Conan 2 hosted repositories: immutable recipe and binary revisions in OCI | proposed |
+| [0039](0039-conan2-hosted-repositories.md) | Conan 2 hosted repositories: immutable recipe and binary revisions in OCI | accepted |

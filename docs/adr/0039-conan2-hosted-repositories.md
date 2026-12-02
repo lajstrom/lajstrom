@@ -1,7 +1,8 @@
 # 0039: Conan 2 hosted repositories
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-30
+- Deciders: gecube
 - Issue: [#1444](https://github.com/lajstrom/lajstrom/issues/1444)
 
 ## Context
@@ -40,6 +41,8 @@ control files, verifies their manifest checksums, and requires the archives name
 manifest. Archives are opaque; this change does not execute recipes or extract package archives.
 Uncommitted sessions expire under the existing session policy. Other content under an existing
 revision is a conflict. Latest orders by original publication time and index ID.
+
+Accepted by the lead on 2026-12-02.
 
 ## Consequences
 
