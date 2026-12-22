@@ -598,6 +598,97 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: listLayers
+      summary: >-
+        The config and the layers of a variant's manifest (read, then the policy as a download,
+        surface browse; #1446, ADR 0039), each with the archive kind Lajstrom reads it as.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+      responses:
+        "200":
+          description: The manifest's config and layers.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LayerList"}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+      - name: digest
+        in: path
+        required: true
+        description: The digest of the config or a layer of the manifest.
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: getLayer
+      summary: >-
+        A layer of a variant's manifest (read, then the policy as a download, surface browse), as a
+        file of the version is served; with decompress=true, the tar inside a tar+gzip or tar+zstd
+        layer, streamed through Lajstrom.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: decompress
+          in: query
+          description: "true: the tar inside a compressed tar layer."
+          schema: {type: string, enum: ["true", "false"]}
+      responses:
+        "200":
+          description: The layer's bytes, application/octet-stream (application/x-tar decompressed), as an attachment.
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+            application/x-tar:
+              schema: {type: string, format: binary}
+        "307":
+          description: The backend's storage serves the layer (blobRedirect); Location says where.
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: decompress=true of a layer that is no compressed tar; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
   /api/v1/repos/{format}/{repo}/versions:delete:
     parameters:
       - $ref: "#/components/parameters/format"
@@ -3829,6 +3920,33 @@ components:
         reason: {type: string, description: Why it is not verified.}
         createdAt: {type: string, format: date-time, description: "The referrer's org.opencontainers.image.created, when it has one."}
         indexedAt: {type: string, format: date-time, description: When ingest or reindex last wrote or saw the row.}
+    LayerList:
+      description: The config and the layers of a variant's manifest (#1446).
+      type: object
+      required: [variant, digest, mediaType, config, layers]
+      properties:
+        variant: {type: string}
+        digest: {type: string, description: "The manifest's digest."}
+        mediaType: {type: string}
+        artifactType: {type: string}
+        config: {$ref: "#/components/schemas/LayerEntry"}
+        layers:
+          type: array
+          items: {$ref: "#/components/schemas/LayerEntry"}
+    LayerEntry:
+      description: The config (index -1) or a layer of a manifest.
+      type: object
+      required: [index, digest, mediaType, size, archive]
+      properties:
+        index: {type: integer}
+        digest: {type: string}
+        mediaType: {type: string}
+        size: {type: integer, format: int64}
+        title: {type: string, description: "org.opencontainers.image.title, when the layer has one."}
+        archive:
+          description: The kind Lajstrom reads the layer as; null for a blob served whole only.
+          type: [string, "null"]
+          enum: [tar, tar+gzip, tar+zstd, null]
     ManifestList:
       description: The manifests of a version's variants, read from the registry.
       type: object

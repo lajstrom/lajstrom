@@ -162,20 +162,29 @@ func (h *handler) registryVariants(r *http.Request, what string) (*index.Repo, *
 // variant v of pkg (index.ManifestPath), below the repo's path, through the provider of the
 // repo's registry.
 func (h *handler) registryRepository(ctx context.Context, repo *index.Repo, pkg *index.Package, v index.Version) (provider.Repository, error) {
-	p, ok := h.providers.Provider(repo.Registry)
-	if !ok || p == nil {
-		return nil, fmt.Errorf("api: repo %s/%s: registry %q is not configured", repo.Format, repo.Name, repo.Registry)
+	p, name, err := h.registryOf(repo, pkg, v)
+	if err != nil {
+		return nil, err
 	}
-	base := strings.Trim(repo.Prefix, "/")
-	if base == "" {
-		base = repo.Format + "/" + repo.Name
-	}
-	name := base + "/" + index.ManifestPath(*pkg, v)
 	rr, err := p.Repository(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("api: repository %s: %w", name, err)
 	}
 	return rr, nil
+}
+
+// registryOf returns the provider of the repo's registry and the name of the OCI repository that
+// holds the manifest of the variant v of pkg (index.ManifestPath), below the repo's path.
+func (h *handler) registryOf(repo *index.Repo, pkg *index.Package, v index.Version) (provider.Provider, string, error) {
+	p, ok := h.providers.Provider(repo.Registry)
+	if !ok || p == nil {
+		return nil, "", fmt.Errorf("api: repo %s/%s: registry %q is not configured", repo.Format, repo.Name, repo.Registry)
+	}
+	base := strings.Trim(repo.Prefix, "/")
+	if base == "" {
+		base = repo.Format + "/" + repo.Name
+	}
+	return p, base + "/" + index.ManifestPath(*pkg, v), nil
 }
 
 // manifestOf reads the manifest of the variant v from rr by its digest, at most h.maxManifest
