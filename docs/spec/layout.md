@@ -366,11 +366,12 @@ type Deletion struct {                      // the principal is a parameter of P
 // Condition makes the delete of a version conditional (docs/api.md, Delete a version); ingest
 // checks it under the locks of the delete, Reference must be the digest the client read, and a
 // failed condition deletes nothing: the version gone is index.ErrNotFound, another digest
-// RefusedChanged, published after UnmodifiedSince RefusedYoung, named by a pointer without
-// Force RefusedProtected.
+// RefusedChanged, published after UnmodifiedSince RefusedYoung, refused by Rank its error
+// (RefusedKept), named by a pointer without Force RefusedProtected.
 type Condition struct {
     Version, Variant string                 // the version the client read; Variant "" without variants
     UnmodifiedSince  time.Time              // a version published after it is refused; zero: none
+    Rank             func(ctx context.Context, versions []index.Version) error // under the locks, the package's journal lock among them, with every row of its versions; nil: no rank
     Force            bool                   // delete a version that pointers name
 }
 type Refusal string                         // why a conditional delete deleted nothing
@@ -378,15 +379,18 @@ const (
     RefusedChanged   Refusal = "changed"    // another digest than the client read (412)
     RefusedYoung     Refusal = "young"      // published after the cut-off (412)
     RefusedProtected Refusal = "protected"  // a pointer names the version (409)
+    RefusedKept      Refusal = "kept"       // a rank rule of the batch keeps it among the package's versions now (412)
 )
 // RefusedError: a Condition failed and nothing was deleted. Unwrap: ErrPrecondition (412) for
-// RefusedChanged and RefusedYoung, index.ErrConflict (409) for RefusedProtected.
+// RefusedChanged, RefusedYoung and RefusedKept, index.ErrConflict (409) for RefusedProtected.
 type RefusedError struct {
     Reason      Refusal
     Subject     string                      // the version, in the message: `version 1.0 of "requests" in pypi/libs`
     Digests     []digest.Digest             // the version's variants now, for RefusedChanged
     PublishedAt time.Time                   // the newest variant's publish time, for RefusedYoung
     Pointers    []Pointer                   // the pointers that name the version, for RefusedProtected, sorted
+    Rank        int                         // the version's rank, 1 the newest, for RefusedKept
+    Rule        string                      // the rule that keeps it (`keepLast 2`), for RefusedKept
 }
 // Pointer names a version and can move to another: an npm dist-tag, Kind "dist-tag".
 type Pointer struct {

@@ -1314,13 +1314,22 @@ the headers the client sets no condition of its own: an operator's delete does n
 age.
 
 `POST …/versions:delete` (`delete`, before the body is read) takes
-`{"items": [{"package", "version", "digests": […]}], "cutoff", "dryRun", "job"}` and deletes each
-item as the conditional `DELETE` above with its digests and the cut-off, never forced, each
-under its own locks; it is not all-or-nothing, and a rerun is idempotent. `200` with
-`{"job", "dryRun", "results": [{"package", "version", "status", …}]}`, a status per item:
-`deleted` (in a dry run: would be), `changed`, `protected`, `young`, `gone`, `error`. Every audit
-row of the batch has the job in `details.job`; every `delete` row has the request's token, when it
-came with one, in `details.token`.
+`{"items": [{"package", "version", "digests": […]}], "cutoff", "dryRun", "job", "keepLast",
+"keepBuilds", "keepNewest"}` and deletes each item as the conditional `DELETE` above with its
+digests and the cut-off, never forced, each under its own locks; it is not all-or-nothing, and a
+rerun is idempotent. The rank rules, each optional, keep a version by its place among its
+package's versions, newest first as `GET …/versions` lists them, among all of them, or in a
+maven repo a release among the releases and a SNAPSHOT build among the builds of its SNAPSHOT
+version (manifest-profile.md §4.2): `keepLast` the newest N (releases), `keepBuilds` the newest N
+builds (maven only, else `400`), `keepNewest` the newest; a negative count is `400`. They are
+checked with the other conditions, and again under the locks of each delete against the
+versions the package has then (index-schema.md, Coordination: every delete of a version takes
+its package's journal lock), the item keeping the place it had when the request read it; without
+them no rank is checked. `200` with `{"job", "dryRun", "results": [{"package", "version",
+"status", …}]}`, a status per item: `deleted` (in a dry run: would be), `changed`, `protected`,
+`young`, `kept` (a rank rule keeps it), `gone`, `error`. Every audit row of the batch has the job
+in `details.job`; every `delete` row has the request's token, when it came with one, in
+`details.token`.
 
 Yanking a pypi version (`write`, #81): `PUT …/packages/<name>/versions/<version>/yank`, with
 `<name>` and `<version>` as the delete above has them and an optional body `{"reason"}` (1 to
