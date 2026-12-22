@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"slices"
 	"testing"
@@ -115,17 +116,24 @@ func checkCheckpoints(t *testing.T, kind Kind, build func(*testing.T, [][]byte) 
 		}
 		out += int64(len(p))
 	}
-	if !slices.Equal(cps, want) {
+	if !sameCheckpoints(cps, want) {
 		t.Fatalf("checkpoints %+v, want %+v", cps, want)
 	}
 	for i, c := range cps {
 		// From a checkpoint: the rest of the stream, and the later checkpoints where they are in
 		// the layer.
 		rest, later := readFrom(t, layer[c.In:], kind, c)
-		if !bytes.Equal(rest, whole[c.Out:]) || !slices.Equal(later, want[i+1:]) {
+		if !bytes.Equal(rest, whole[c.Out:]) || !sameCheckpoints(later, want[i+1:]) {
 			t.Errorf("from %+v: %d bytes, met %+v; want %d and %+v", c, len(rest), later, len(whole)-int(c.Out), want[i+1:])
 		}
 	}
+}
+
+// sameCheckpoints compares checkpoints by place: In, Bits, Out, and the window's length.
+func sameCheckpoints(a, b []Checkpoint) bool {
+	return slices.EqualFunc(a, b, func(x, y Checkpoint) bool {
+		return x.In == y.In && x.Bits == y.Bits && x.Out == y.Out && len(x.Window) == len(y.Window)
+	})
 }
 
 // readFrom decompresses layer, which starts at the checkpoint at, whole: what it gives, and the
@@ -255,6 +263,129 @@ func FuzzZstdFrames(f *testing.F) {
 		if err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(plain, 1<<20))
 			done()
+		}
+	})
+}
+
+// bigPlain is a plain text of n bytes of many shapes, for the checkpoints inside a gzip member.
+func bigPlain(n int) []byte {
+	var b bytes.Buffer
+	in := deflateInputs()
+	for i := 0; b.Len() < n; i++ {
+		b.Write(in["mixed"])
+		b.Write(in["text"][:i%7*1000])
+		b.Write(in["random"][:i%5*4000])
+	}
+	return b.Bytes()[:n]
+}
+
+// TestGzipBlockCheckpoints: a gzip stream of one member, or of large members, tells a checkpoint
+// with a window at a deflate block's start WindowGap apart, and one at each member's start; read
+// from any, it gives the rest of the stream, its next members included.
+func TestGzipBlockCheckpoints(t *testing.T) {
+	plain := bigPlain(20 << 20)
+	one, _ := gzipMembersOf(t, [][]byte{plain})
+	many, starts := gzipMembersOf(t, [][]byte{plain[:9<<20], plain[9<<20 : 18<<20], plain[18<<20:]})
+	for name, layer := range map[string][]byte{"one member": one, "three members": many} {
+		got, cps := readFrom(t, layer, KindTarGzip, Checkpoint{})
+		if !bytes.Equal(got, plain) {
+			t.Fatalf("%s: %d bytes, want %d", name, len(got), len(plain))
+		}
+		windows := 0
+		for i, c := range cps {
+			if i > 0 && c.Out-cps[i-1].Out < CheckpointGap {
+				t.Errorf("%s: checkpoints %+v and %+v too close", name, cps[i-1], c)
+			}
+			if c.Window != nil {
+				windows++
+				if len(c.Window) != 1<<15 || !bytes.Equal(c.Window, plain[c.Out-1<<15:c.Out]) {
+					t.Errorf("%s: the window of %d is not the 32 KiB before it", name, c.Out)
+				}
+			}
+			rest, _ := readFrom(t, layer[c.In:], KindTarGzip, c)
+			if !bytes.Equal(rest, plain[c.Out:]) {
+				t.Errorf("%s from %d/%d: %d bytes, want %d", name, c.In, c.Bits, len(rest), len(plain)-int(c.Out))
+			}
+		}
+		if windows < 3 {
+			t.Errorf("%s: %d checkpoints with a window, want one per WindowGap", name, windows)
+		}
+		if name == "three members" && !slices.ContainsFunc(cps, func(c Checkpoint) bool { return c.Window == nil && c.In == starts[1] }) {
+			t.Errorf("%s: no checkpoint at the second member's start %d: %+v", name, starts[1], cps)
+		}
+	}
+}
+
+// TestGzipDeepChecks: read deep from its start, a member whose trailer does not match its data is
+// ErrCorrupt, as gzip.Reader says; every optional field of a header reads, its CRC checked.
+func TestGzipDeepChecks(t *testing.T) {
+	layer, _ := gzipMembersOf(t, [][]byte{[]byte("some data")})
+	bad := bytes.Clone(layer)
+	bad[len(bad)-5] ^= 1 // the CRC-32
+	if _, err := readDeep(bad); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a wrong CRC: %v", err)
+	}
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	w.Header = gzip.Header{Name: "file.tar", Comment: "a comment", Extra: []byte("xx")}
+	_, _ = w.Write([]byte("named"))
+	_ = w.Close()
+	if got, err := readDeep(b.Bytes()); err != nil || string(got) != "named" {
+		t.Errorf("a header with extra, name and comment: %q, %v", got, err)
+	}
+	// FHCRC, which gzip.Writer does not write: the header by hand.
+	hdr := []byte{0x1f, 0x8b, 8, 2, 0, 0, 0, 0, 0, 255}
+	crc := crc32.ChecksumIEEE(hdr)
+	body := deflateOf(t, []byte("hcrc"), 6)
+	trailer := binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE([]byte("hcrc"))), 4)
+	low := uint16(crc) // #nosec G115 -- the low 16 bits are the header CRC
+	good := slices.Concat(hdr, binary.LittleEndian.AppendUint16(nil, low), body, trailer)
+	if got, err := readDeep(good); err != nil || string(got) != "hcrc" {
+		t.Errorf("a header CRC: %q, %v", got, err)
+	}
+	wrong := slices.Concat(hdr, binary.LittleEndian.AppendUint16(nil, low+1), body, trailer)
+	if _, err := readDeep(wrong); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a wrong header CRC: %v", err)
+	}
+	for name, l := range map[string][]byte{"empty": nil, "header only": {0x1f, 0x8b, 8, 0x20, 0, 0, 0, 0, 0, 0}, "short": {0x1f, 0x8b, 8}} {
+		if _, err := readDeep(l); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// readDeep reads a gzip stream deep, from its start.
+func readDeep(layer []byte) ([]byte, error) {
+	plain, done, err := DecompressFrom(bytes.NewReader(layer), KindTarGzip, Checkpoint{}, func(Checkpoint) {})
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return io.ReadAll(plain)
+}
+
+// FuzzGzipDeep: read deep, any gzip stream gives what gzip.Reader gives, and an error where it has
+// one.
+func FuzzGzipDeep(f *testing.F) {
+	var b bytes.Buffer
+	for _, p := range []string{"one", "two members", ""} {
+		w := gzip.NewWriter(&b)
+		_, _ = w.Write([]byte(p))
+		_ = w.Close()
+		f.Add(bytes.Clone(b.Bytes()))
+	}
+	f.Fuzz(func(t *testing.T, layer []byte) {
+		var want []byte
+		z, wantErr := gzip.NewReader(bytes.NewReader(layer))
+		if wantErr == nil {
+			want, wantErr = io.ReadAll(io.LimitReader(z, 4<<20))
+		}
+		got, gotErr := readDeep(layer)
+		if len(got) > 4<<20 {
+			got = got[:4<<20]
+		}
+		if (wantErr == nil) != (gotErr == nil) || (wantErr == nil && !bytes.Equal(got, want)) {
+			t.Fatalf("gzip: %d bytes, %v; deep: %d bytes, %v", len(want), wantErr, len(got), gotErr)
 		}
 	})
 }
