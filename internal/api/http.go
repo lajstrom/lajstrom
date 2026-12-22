@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/archive"
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/auth/ci"
+	"github.com/lajstrom/lajstrom/internal/config"
 	"github.com/lajstrom/lajstrom/internal/format"
 	"github.com/lajstrom/lajstrom/internal/index"
 	"github.com/lajstrom/lajstrom/internal/policy"
@@ -106,6 +108,12 @@ type Options struct {
 	// BrowseLimits bound each pass over a layer of the browsing routes (configuration.md, browse); a
 	// zero field takes its default.
 	BrowseLimits archive.Limits
+	// BrowsePasses is browse.passes: the passes over layers at once on the replica, one per
+	// principal; zero means config.DefaultBrowsePasses.
+	BrowsePasses int
+	// passes is the limiter of the passes to use, for the tests of the package; nil makes one of
+	// BrowsePasses.
+	passes *passLimit
 	// Rules is the service behind /api/v1/policy/rules (docs/spec/policy.md §7); nil answers
 	// them 501.
 	Rules *Rules
@@ -260,9 +268,13 @@ func New(o Options) http.Handler {
 		deleter: o.Deleter, prefetcher: o.Prefetcher, journal: o.Journal, boot: o.Bootstrap, info: o.Info, log: o.Log,
 		webhooks: o.Webhooks, passwords: o.Passwords, loginLifetime: o.LoginLifetime, loginIdle: o.LoginIdle, handoffs: o.Handoffs, proofs: o.DPoP,
 		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy, browse: o.BrowseLimits,
-		rules: o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
+		passes: o.passes,
+		rules:  o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
 		locate: o.Locate, ci: o.CIPolicies, authenticate: o.Authenticate, requireReason: o.RequireReason, secondAdmin: o.SecondAdmin,
 		approvals: o.Approvals, access: o.Access}
+	if h.passes == nil {
+		h.passes = &passLimit{max: cmp.Or(o.BrowsePasses, config.DefaultBrowsePasses), by: map[string]bool{}}
+	}
 	if h.loginLifetime <= 0 {
 		h.loginLifetime = DefaultLoginLifetime
 	}
@@ -439,7 +451,9 @@ type handler struct {
 	// policy is Options.Policy.
 	policy *policy.Decider
 	// browse is Options.BrowseLimits.
-	browse      archive.Limits
+	browse archive.Limits
+	// passes is the bound of Options.BrowsePasses.
+	passes      *passLimit
 	maxManifest int64
 	// rules, verdicter and policyKey are Options.Rules, Options.Verdicter and Options.PolicyKey.
 	rules     *Rules

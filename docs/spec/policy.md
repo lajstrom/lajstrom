@@ -281,7 +281,8 @@ the version, surface `browse`, before any request to the registry: a decision ot
 is `403` with the message of §6.6 and its `policy.refuse` row. A caller with `manage` on the repo
 is answered anyway, with `Lajstrom-Verdict: <effect>; reason="…"` (and `until=<RFC 3339>` for a
 quarantine), and each such answer appends the audit row `browse.override` with the subject, the
-digest and `details` `{"effect", "reason", "route", "layer", "path"}`: triage reads inside what it
+digest and `details` `{"effect", "reason", "route", "layer", "path", "entry"}` (`route` the pattern,
+`layer` the digest, `path` and `entry` what the request named; `lifts` for a quarantine): triage reads inside what it
 quarantines, and the audit shows who did.
 
 ## 7. The management API
