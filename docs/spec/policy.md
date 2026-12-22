@@ -272,7 +272,17 @@ in a transaction of its own (rbac.md §5): the repo, the subject `<name> <versio
 (the path and the reference on `/v2`), the digest when known, and `details` `{"surface", "effect",
 "reason"}` with `rule` (its id) or `verdict` (the referrer's digest) and `source`, or with
 `requirement`, the requirement not met as the repo's policy has it (`{"predicateType",
-"signedBy"}`). `surface` is `download`, `upload`, `fetch`, `prefetch`, `pull` or `push`.
+"signedBy"}`). `surface` is `download`, `upload`, `fetch`, `prefetch`, `pull`, `push` or `browse`.
+
+### 6.7 Browsing a version
+
+The browsing routes of http-routing.md §4 (#1446, ADR 0039) decide as a download does (§6.2), on
+the version, surface `browse`, before any request to the registry: a decision other than `allow`
+is `403` with the message of §6.6 and its `policy.refuse` row. A caller with `manage` on the repo
+is answered anyway, with `Lajstrom-Verdict: <effect>; reason="…"` (and `until=<RFC 3339>` for a
+quarantine), and each such answer appends the audit row `browse.override` with the subject, the
+digest and `details` `{"effect", "reason", "route", "layer", "path"}`: triage reads inside what it
+quarantines, and the audit shows who did.
 
 ## 7. The management API
 

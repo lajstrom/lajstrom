@@ -71,10 +71,11 @@ Every error is answered with one envelope:
 | 403 | `FORBIDDEN` | the caller lacks the action, by its bindings or by the scopes of its token, or the admin role for a system resource: creating a repo, users, bindings, the audit log, every token, the registries; or the registry refused a write for a limit or a quota of its own (a prefetch into a full Harbor project), which the message names ([operations.md](operations.md#a-registrys-limits-and-quotas)); or the password is right and its user must change it first ([Change at first use](auth.md#password-rules-your-own-password-change-at-first-use)); or, under `auth.admin.requireMFA`, an admin whose credential is not a web UI's sign-in through OIDC, the message naming the setting and the kind of the credential ([auth.md](auth.md#administrative-access-with-a-second-factor)) |
 | 404 | `NOT_FOUND` | no such repo, user, token or endpoint |
 | 408 | `INVALID` | the body stopped: no byte came within `server.stallTimeout` ([configuration.md](configuration.md#server)); the message is fixed, and the connection is closed |
-| 409 | `CONFLICT` | the repo exists, has versions and the delete is not forced, or is a member of a group; a live user has the name; a live token of the owner has the name; the binding exists; the change would leave no enabled user with an admin binding; a reindex that overlaps runs; a pointer names the version to delete, or the registry refuses to delete its manifest alone |
+| 409 | `CONFLICT` | the repo exists, has versions and the delete is not forced, or is a member of a group; a live user has the name; a live token of the owner has the name; the binding exists; the change would leave no enabled user with an admin binding; a reindex that overlaps runs; a pointer names the version to delete, or the registry refuses to delete its manifest alone; a file to browse that is a symlink, a directory or a device ([Browse a version](#browse-a-version-its-layers-and-the-files-in-them)) |
 | 412 | `CONFLICT` | a conditional delete found the version changed since the client read it, or published after the cut-off; nothing was deleted. Or `If-Match` names no revision the repo, user, webhook or CI trust policy has ([Revisions](#revisions)): the answer's `ETag` is its revision now, and nothing changed |
 | 413 | `INVALID` | the body is larger than 64 KiB |
-| 429 | `UNAVAILABLE` | too many failed logins: the password is not checked until the time in `Retry-After` has passed ([auth.md](auth.md#failed-logins)) |
+| 422 | `INVALID` | a file to browse lies past a limit of `browse` ([configuration.md](configuration.md#browse)) that the pass over its layer reached; the message names the key |
+| 429 | `UNAVAILABLE` | too many failed logins: the password is not checked until the time in `Retry-After` has passed ([auth.md](auth.md#failed-logins)); or more passes over layers than the replica runs at once (`browse.passes`), with `Retry-After` |
 | 501 | `UNAVAILABLE` | a version delete on a registry that does not delete manifests (`capabilities.deleteManifest: false`); the message names the registry, and nothing was deleted |
 | 502 | `UNAVAILABLE` | a version delete that the registry refused: it rejected Lajstrom's credentials or the request; the message is the status text and names the variants deleted before, the cause is in the server log with the request id |
 | 503 | `UNAVAILABLE` | the index database does not answer, or a registry's circuit breaker is open; try again after `Retry-After` ([operations.md](operations.md#readiness)); or the registry took a write (a prefetch) and does not serve it yet, `Retry-After: 30`, and the message names what it does not serve after the status text ([operations.md](operations.md#an-eventually-consistent-registry)) |
@@ -858,6 +859,66 @@ version.
   read without the registry.
 - A variant whose OCI repository the registry does not have has no referrers. `503
   UNAVAILABLE` when the registry does not answer.
+
+### Browse a version: its layers and the files in them
+
+What a version holds, from its manifest down to each file inside its layers (#1446,
+[ADR 0039](adr/0039-browsing-what-an-artifact-holds.md)): for a security review, an incident, or
+a look inside an image whose intermediate layers carry what the running container no longer
+shows. Every route is under `…/packages/<package>/versions/<version>` and needs `read`; `404` as
+for the version. `?variant=` picks the variant (`""` for a format without variants), and an
+image index `?platform=<os>/<arch>[/<variant>]`. In an `oci` repo `<package>` is the repository
+path below the repo, one segment with `/` as `%2F`, and `<version>` a tag or a digest. A verdict
+other than `allow` refuses them as it refuses a download; a caller with `manage` is answered
+anyway, with `Lajstrom-Verdict` and an audit row ([policy.md](spec/policy.md) §6.7).
+
+| Route | Answers |
+| --- | --- |
+| `GET …/layers` | the manifest's config and layers, each with its `index`, `digest`, `mediaType`, `size`, `title` (`org.opencontainers.image.title`) and `archive`, the kind Lajstrom reads: `tar`, `tar+gzip`, `tar+zstd`, `zip`, `estargz`, `zstd:chunked`, or `null` for a layer served whole only. Of an image index without `?platform=`: its manifests with their `platform` |
+| `GET …/layers/<digest>` | the layer, as a file of the version is served (decrypted in an encrypted repo, a `307` to the backend where `blobRedirect` allows it). `?decompress=true`: the tar inside a `tar+gzip` or `tar+zstd` layer, `application/x-tar`, through Lajstrom |
+| `GET …/layers/<digest>/entries` | a page of the layer's entries in the archive's order: `index`, `path` (as stored: `../`, a leading `/` and a second entry of one name stay as they are), `type` (`file`, `dir`, `symlink`, `hardlink`, `char`, `block`, `fifo`), `size`, `mode`, `mtime`, `uid`, `gid`, `linkTarget`, and `whiteout` (`file` for `.wh.<name>`, `opaque` for `.wh..wh..opq`) |
+| `GET …/layers/<digest>/file?path=<p>` or `?entry=<n>` | one entry's bytes, as that layer holds it, even where a later layer replaces or deletes it |
+| `GET …/tree[?prefix=]` | a page of the merged view: each path the image shows, with `layer` (the index of the layer it comes from) and the fields of an entry |
+| `GET …/tree/file?path=<p>` | the bytes of a path as the image shows it, from the layer `Lajstrom-Layer` names |
+| `GET …/hidden` | a page of what the merged view does not show: `path`, `layer` (where it is), `hiddenBy` (the layer that hides it) and `how` (`whiteout`, `opaque`, `replaced`) |
+| `GET …/archive` | the version whole as an OCI image layout in a tar (`oci-layout`, `index.json`, `blobs/sha256/…`): its manifest, or every manifest of an index, with the config and the layers, in the form the registry holds them (an encrypted repo's decrypted) |
+
+```sh
+curl -s "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/hidden?platform=linux/amd64"
+```
+
+```json
+{
+  "hidden": [
+    {"path": "app/.env", "layer": 3, "hiddenBy": 5, "how": "whiteout"},
+    {"path": "root/.cache/pip", "layer": 2, "hiddenBy": 4, "how": "opaque"},
+    {"path": "etc/app/config.yaml", "layer": 1, "hiddenBy": 6, "how": "replaced"}
+  ],
+  "next": "…"
+}
+```
+
+```sh
+curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sha256:9f2c…/file?path=app/.env&platform=linux/amd64"
+```
+
+- **Files** are `application/octet-stream` with `Content-Disposition: attachment` and the base
+  name, stripped of `/`, `\` and control characters, and with `Lajstrom-Layer: <digest>`,
+  `Lajstrom-Entry: <index>` and `ETag: "<layer digest>/<index>"`. A `path` is the exact bytes the
+  archive stores, percent-encoded; it is never cleaned, and two entries of one path are told
+  apart by `?entry=`. A symlink, a directory or a device is `409 CONFLICT` naming its type and
+  target: links are never followed. A hardlink serves its target, from the same layer, or from
+  the merged view in `…/tree/file`.
+- **Pages** are `?limit=` and `?cursor=` as everywhere. A listing that reaches a `browse` limit
+  of [configuration.md](configuration.md#browse) has `"truncated": "<key>"` and no `next`; a
+  file past one is `422 INVALID` naming it.
+- **The first listing of a layer** reads it once and keeps its table of contents
+  ([index-schema.md](spec/index-schema.md), `layer_tocs`); the next ones, and the files, read
+  that. A layer over `browse.syncSize` is indexed in the background: `202` with
+  `{"state": "building"}` and `Retry-After`, until it is done. More passes than a replica runs
+  (`browse.passes`) are `429 UNAVAILABLE` with `Retry-After`.
+- **What is not read as an archive:** nested archives (a jar inside a layer, the `data.tar` of a
+  `.deb`), `ar` and `cpio`. Their layers are listed with `archive: null` and served whole.
 
 ### Delete a version: `DELETE /api/v1/repos/<format>/<name>/packages/<package>/versions/<version>`
 
