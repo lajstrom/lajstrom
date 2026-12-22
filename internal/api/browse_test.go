@@ -56,6 +56,9 @@ var sdistEntries = []tarEntry{
 	{h: tar.Header{Name: "../escape"}, data: "x"},
 }
 
+// tarHeader is the header of a file entry named name, the rest filled by tarOfEntries.
+func tarHeader(name string) tar.Header { return tar.Header{Name: name} }
+
 func tarOfEntries(t *testing.T, entries []tarEntry) []byte {
 	t.Helper()
 	var b bytes.Buffer
