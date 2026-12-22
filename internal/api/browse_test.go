@@ -171,9 +171,12 @@ func TestGetLayer(t *testing.T) {
 }
 
 // TestBrowseAccessAndPolicy: read on the repo comes first (a repo the caller may not read is
-// 404), and a version the policy denies is 403 on every browsing route.
+// 404, and the registry is not asked); a version the policy denies is 403 with the reason on
+// every browsing route for a reader, and answered to a caller with manage, with Lajstrom-Verdict
+// and the audit row browse.override.
 func TestBrowseAccessAndPolicy(t *testing.T) {
-	f := newBrowseFixture(t, Options{Auth: fakeAuth{grants: map[string]bool{"user:alice read pypi/libs": true}}})
+	grants := fakeAuth{grants: map[string]bool{"user:alice read pypi/libs": true, "user:admin read */*": true, "user:admin manage */*": true}}
+	f := newBrowseFixture(t, Options{Auth: grants})
 	wantStatus(t, f.do(http.MethodGet, versionPath+"/layers?variant=sdist", "", alice), http.StatusOK)
 	f.fake.FailRequests = provider.ErrUnavailable // a denial asks the registry nothing
 	wantError(t, f.do(http.MethodGet, versionPath+"/layers?variant=sdist", "", bob), http.StatusNotFound, codeNotFound)
@@ -184,13 +187,61 @@ func TestBrowseAccessAndPolicy(t *testing.T) {
 		Reason: "CVE-2026-1234", CreatedBy: "user:u"}
 	must(t, f.st.CreatePolicyRule(ctx, &rule))
 	d := policy.New(policy.Options{Index: f.st, Log: slog.New(slog.DiscardHandler)})
-	f.h = recordStatuses(New(Options{Repos: f.repos, Log: slog.New(slog.DiscardHandler), Providers: provider.Map{"local": f.fake}, Policy: d}))
-	for _, route := range []string{"/layers?variant=sdist", "/layers/" + f.sdistD.String() + "?variant=sdist"} {
+	f.h = recordStatuses(New(Options{Repos: f.repos, Auth: grants, Log: slog.New(slog.DiscardHandler),
+		Providers: provider.Map{"local": f.fake}, Policy: d}))
+	routes := []string{"/layers?variant=sdist", "/layers/" + f.sdistD.String() + "?variant=sdist",
+		"/layers/" + f.sdistD.String() + "/file?variant=sdist&path=requests-2.0/.env"}
+	for _, route := range routes {
+		wantError(t, f.do(http.MethodGet, versionPath+route, "", alice), http.StatusForbidden, codeForbidden, "CVE-2026-1234")
+	}
+	for _, route := range routes {
 		rr := f.do(http.MethodGet, versionPath+route, "", admin)
-		wantError(t, rr, http.StatusForbidden, codeForbidden)
-		if !bytes.Contains(rr.Body.Bytes(), []byte("CVE-2026-1234")) {
-			t.Errorf("%s: %s, want the rule's reason", route, rr.Body)
+		if rr.Code != http.StatusOK || rr.Header().Get("Lajstrom-Verdict") != `deny; reason="CVE-2026-1234"` {
+			t.Errorf("%s as admin: %d, Lajstrom-Verdict %q; want 200 and the verdict", route, rr.Code, rr.Header().Get("Lajstrom-Verdict"))
 		}
+	}
+	rows, err := f.st.ListAudit(ctx, index.AuditFilter{})
+	must(t, err)
+	overrides := 0
+	for _, ev := range rows {
+		if ev.Action == policy.ActionBrowseOverride {
+			overrides++
+			if ev.Principal != "user:admin" || ev.Repo != "pypi/libs" || !bytes.Contains(ev.Details, []byte(`"reason":"CVE-2026-1234"`)) {
+				t.Errorf("browse.override row: %+v %s", ev, ev.Details)
+			}
+		}
+	}
+	if overrides != len(routes) {
+		t.Errorf("%d browse.override rows, want %d", overrides, len(routes))
+	}
+}
+
+// TestBrowsePasses: more passes over layers than browse.passes, or a second one of a principal, is
+// 429 with Retry-After; a pass given back frees its place.
+func TestBrowsePasses(t *testing.T) {
+	one := &passLimit{max: 1, by: map[string]bool{}}
+	f := newBrowseFixture(t, Options{passes: one})
+	entries := versionPath + "/layers/" + f.sdistD.String() + "/entries?variant=sdist"
+	done, ok := one.acquire("user:someone")
+	if !ok {
+		t.Fatal("the first pass was refused")
+	}
+	rr := f.do(http.MethodGet, entries, "", admin)
+	wantError(t, rr, http.StatusTooManyRequests, codeUnavailable, "browse.passes")
+	if rr.Header().Get("Retry-After") == "" {
+		t.Error("429 without Retry-After")
+	}
+	done()
+	wantStatus(t, f.do(http.MethodGet, entries, "", admin), http.StatusOK)
+	two := &passLimit{max: 2, by: map[string]bool{}}
+	if _, ok := two.acquire("user:a"); !ok {
+		t.Fatal("a's first pass refused")
+	}
+	if _, ok := two.acquire("user:a"); ok {
+		t.Error("a second pass of one principal was given")
+	}
+	if _, ok := two.acquire("user:b"); !ok {
+		t.Error("b's pass refused while one place is free")
 	}
 }
 

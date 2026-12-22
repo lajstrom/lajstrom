@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -85,9 +86,9 @@ func (b *browsed) needManifest() error {
 // browseVersion returns the variant of the request's version (read on the repo, checked first;
 // one variant, or the one ?variant= names), decided by the policy (checkBrowse), and its
 // manifest read from the registry as GET …/manifest reads it.
-func (h *handler) browseVersion(r *http.Request) (*browsed, error) {
+func (h *handler) browseVersion(w http.ResponseWriter, r *http.Request) (*browsed, error) {
 	if r.PathValue("format") == "oci" {
-		return h.browseImage(r)
+		return h.browseImage(w, r)
 	}
 	repo, pkg, rows, err := h.registryVariants(r, "browse a version of")
 	if err != nil {
@@ -102,7 +103,7 @@ func (h *handler) browseVersion(r *http.Request) (*browsed, error) {
 	}
 	v := rows[0]
 	ctx := r.Context()
-	if err := h.checkBrowse(r, policy.Subject{Repo: *repo, Name: pkg.Name, Version: v.Version, Variant: v.Variant, Digest: v.Digest,
+	if err := h.checkBrowse(w, r, policy.Subject{Repo: *repo, Name: pkg.Name, Version: v.Version, Variant: v.Variant, Digest: v.Digest,
 		Published: v.CreatedAt}); err != nil {
 		return nil, err
 	}
@@ -149,7 +150,7 @@ func imageIndex(mt string) bool {
 // an image index takes ?platform=<os>/<arch>[/<variant>]. The policy decides on the path, the tag
 // ("" for a digest) and the digest the reference resolved to, as a pull of /v2 does. An index
 // without ?platform= is answered by GET …/layers with its manifests, and is 400 elsewhere.
-func (h *handler) browseImage(r *http.Request) (*browsed, error) {
+func (h *handler) browseImage(w http.ResponseWriter, r *http.Request) (*browsed, error) {
 	b, rr, err := h.imageRepository(r)
 	if err != nil {
 		return nil, err
@@ -167,7 +168,7 @@ func (h *handler) browseImage(r *http.Request) (*browsed, error) {
 	if _, err := digest.Parse(ref); err == nil {
 		tag = ""
 	}
-	if err := h.checkBrowse(r, policy.Subject{Repo: *b.repo, Name: path, Version: tag, Digest: desc.Digest}); err != nil {
+	if err := h.checkBrowse(w, r, policy.Subject{Repo: *b.repo, Name: path, Version: tag, Digest: desc.Digest}); err != nil {
 		return nil, err
 	}
 	raw, err := h.fetchManifest(ctx, rr, desc, what)
@@ -313,21 +314,84 @@ func platformManifest(ix ocispec.Index, want string) (ocispec.Descriptor, bool) 
 
 // checkBrowse decides s with the server's policy (docs/spec/policy.md §6.7): a decision other
 // than allow is the *policy.DeniedError, answered 403 after its audit row policy.refuse with the
-// surface browse.
-func (h *handler) checkBrowse(r *http.Request, s policy.Subject) error {
+// surface browse; but a caller with manage on the repo is answered, with Lajstrom-Verdict and the
+// audit row browse.override, since triage reads inside what it quarantines.
+func (h *handler) checkBrowse(w http.ResponseWriter, r *http.Request, s policy.Subject) error {
 	ctx := r.Context()
 	err := h.policy.Check(ctx, s)
 	var denied *policy.DeniedError
-	if errors.As(err, &denied) {
-		h.policy.Refuse(ctx, policy.SurfaceBrowse, denied, auth.PrincipalFrom(ctx))
+	if !errors.As(err, &denied) {
+		return err
 	}
+	if h.allow(r, auth.ActionManage, s.Repo.Format, s.Repo.Name) == nil {
+		w.Header().Set("Lajstrom-Verdict", verdictHeader(denied.Verdict))
+		h.policy.Overridden(ctx, denied, auth.PrincipalFrom(ctx), map[string]any{"route": r.Pattern,
+			"layer": r.PathValue("digest"), "path": r.URL.Query().Get("path"), "entry": r.URL.Query().Get("entry")})
+		return nil
+	}
+	h.policy.Refuse(ctx, policy.SurfaceBrowse, denied, auth.PrincipalFrom(ctx))
 	return err
+}
+
+// verdictHeader is Lajstrom-Verdict of a verdict: its effect, its reason quoted (control
+// characters dropped), and the end of a quarantine.
+func verdictHeader(v policy.Verdict) string {
+	reason := strings.Map(func(c rune) rune {
+		if c < 0x20 || c == 0x7f {
+			return -1
+		}
+		return c
+	}, v.Reason)
+	out := v.Effect + "; reason=" + strconv.Quote(reason)
+	if v.Effect == policy.EffectQuarantine && !v.Lifts.IsZero() {
+		out += "; until=" + v.Lifts.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+// passLimit bounds the passes over layers (browse.passes): so many at once on the replica, one per
+// principal. A request that would pass the bound is 429 with Retry-After.
+type passLimit struct {
+	mu  sync.Mutex
+	max int
+	n   int
+	by  map[string]bool
+}
+
+// acquire takes a pass for principal, and what gives it back; false when none is free.
+func (l *passLimit) acquire(principal string) (func(), bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n >= l.max || l.by[principal] {
+		return nil, false
+	}
+	l.n++
+	l.by[principal] = true
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.n--
+		delete(l.by, principal)
+	}, true
+}
+
+// pass takes a pass for the request's principal (passLimit); when none is free it answers 429
+// UNAVAILABLE with Retry-After and returns false.
+func (h *handler) pass(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	done, ok := h.passes.acquire(auth.PrincipalFrom(r.Context()).String())
+	if ok {
+		return done, true
+	}
+	w.Header().Set("Retry-After", "5")
+	h.writeJSON(w, r, http.StatusTooManyRequests, envelope{Error: envelopeError{Code: codeUnavailable,
+		Message: "more passes over layers than browse.passes allows at once: try again later"}})
+	return nil, false
 }
 
 // listLayers answers GET …/versions/{version}/layers: read, the policy, then the manifest's
 // config and layers.
-func (h *handler) listLayers(_ http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+func (h *handler) listLayers(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -415,7 +479,7 @@ func (b *browsed) layerOf(r *http.Request) (ocispec.Descriptor, error) {
 // served (format.ServeBlob, a 307 where blobRedirect allows it), or with ?decompress=true the tar
 // inside a tar+gzip or tar+zstd layer, streamed through Lajstrom.
 func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -436,6 +500,11 @@ func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, er
 		}
 		return 0, nil, nil
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	k := kindOf(d, nil)
 	if k == archive.KindNone || k == archive.KindTar {
 		return 0, nil, &clientError{msg: fmt.Sprintf("decompress: the layer %s is not a compressed tar", d.Digest), err: index.ErrConflict}
@@ -545,11 +614,16 @@ func (h *handler) walkLayer(ctx context.Context, b *browsed, d ocispec.Descripto
 
 // listEntries answers GET …/layers/{digest}/entries: a page of the layer's entries, read in one
 // pass from the start; a pass that reaches a browse limit answers what it read, truncated.
-func (h *handler) listEntries(_ http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+func (h *handler) listEntries(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	d, err := b.layerOf(r)
 	if err != nil {
 		return 0, nil, err
@@ -591,10 +665,15 @@ func (h *handler) listEntries(_ http.ResponseWriter, r *http.Request) (int, any,
 // one by its index. A hardlink serves its target, the last file of its path before it; a
 // symlink, a directory or a device is 409; a pass that reaches a browse limit first is 422.
 func (h *handler) getLayerFile(w http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	d, err := b.layerOf(r)
 	if err != nil {
 		return 0, nil, err
@@ -786,11 +865,16 @@ func (h *handler) merged(ctx context.Context, b *browsed) (tree []archive.Merged
 
 // listTree answers GET …/tree[?prefix=]: a page of the merged view, the names that start with
 // ?prefix=, after the cursor's name.
-func (h *handler) listTree(_ http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+func (h *handler) listTree(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	if err := b.needManifest(); err != nil {
 		return 0, nil, err
 	}
@@ -818,11 +902,16 @@ func (h *handler) listTree(_ http.ResponseWriter, r *http.Request) (int, any, er
 }
 
 // listHidden answers GET …/hidden: a page of what the merged view hides, by name and layer.
-func (h *handler) listHidden(_ http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+func (h *handler) listHidden(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	if err := b.needManifest(); err != nil {
 		return 0, nil, err
 	}
@@ -868,10 +957,15 @@ func hiddenKeyLess(a, b string) bool {
 // layer that holds it there (Lajstrom-Layer); a hardlink serves its target in the merged view. A
 // path the view does not show is 404 (…/hidden lists what the layers hide).
 func (h *handler) getTreeFile(w http.ResponseWriter, r *http.Request) (int, any, error) {
-	b, err := h.browseVersion(r)
+	b, err := h.browseVersion(w, r)
 	if err != nil {
 		return 0, nil, err
 	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
 	if err := b.needManifest(); err != nil {
 		return 0, nil, err
 	}

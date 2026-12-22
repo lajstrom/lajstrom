@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/lajstrom/lajstrom/internal/api"
+	"github.com/lajstrom/lajstrom/internal/archive"
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/auth/dpop"
 	"github.com/lajstrom/lajstrom/internal/config"
@@ -267,6 +268,8 @@ func newServeCmd(a *app) *cobra.Command {
 				Handoffs: handoffsOf(edge), DPoP: proofs,
 				Registries: registryReport{cfgs: c.Registries, providers: providers, health: health, replica: rep.row.ID},
 				Providers:  providers, MaxManifestSize: c.Server.MaxManifestSize, Policy: decider,
+				BrowseLimits: archive.Limits{MaxUnpacked: c.Browse.MaxUnpacked, MaxRatio: c.Browse.MaxRatio, MaxEntries: c.Browse.MaxEntries,
+					MaxHeader: c.Browse.MaxHeader}, BrowsePasses: c.Browse.Passes,
 				Rules: newRules(c, st, a.log), Verdicter: pipe, PolicyKey: apiPolicyKey(pkey), Locate: locateIn(lookupIn(plugins)),
 				CIPolicies: ciPolicies, RequireReason: c.Auth.RequireReason, SecondAdmin: c.Auth.Approval == config.ApprovalSecondAdmin,
 				Access: accessConfigOf(c)})
