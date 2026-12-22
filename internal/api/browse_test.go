@@ -6,12 +6,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
@@ -357,4 +359,57 @@ func TestGetLayerFile(t *testing.T) {
 
 	g := newBrowseFixture(t, Options{BrowseLimits: archive.Limits{MaxEntries: 2}})
 	wantError(t, g.do(http.MethodGet, base+"entry=5", "", admin), http.StatusUnprocessableEntity, codeInvalid, "browse.maxEntries")
+}
+
+// TestLayerTOC: the first listing of a layer stores its table of contents in layer_tocs; the next
+// ones read that row, not the layer (a row with an entry the layer lacks shows it), and a row that
+// does not decode is built again from the layer.
+func TestLayerTOC(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	ctx := context.Background()
+	base := versionPath + "/layers/" + f.sdistD.String() + "/entries?variant=sdist"
+	if _, err := f.st.GetLayerTOC(ctx, f.sdistD); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("a table of contents before any listing: %v", err)
+	}
+	wantStatus(t, f.do(http.MethodGet, base, "", admin), http.StatusOK)
+	row, err := f.st.GetLayerTOC(ctx, f.sdistD)
+	must(t, err)
+	if row.Kind != "tar+gzip" || row.Entries != len(sdistEntries) || row.Truncated != "" {
+		t.Errorf("the row: %+v", row)
+	}
+	toc, err := encodeTOC([]archive.Entry{{Index: 0, Path: "from-the-toc", Type: archive.TypeFile}})
+	must(t, err)
+	must(t, f.st.PutLayerTOC(ctx, &index.LayerTOC{Digest: f.sdistD, Kind: "tar+gzip", Entries: 1, TOC: toc}))
+	var l EntryList
+	decodeJSON(t, f.do(http.MethodGet, base, "", admin), http.StatusOK, &l)
+	if len(l.Entries) != 1 || l.Entries[0].Path != "from-the-toc" {
+		t.Errorf("entries with a stored table of contents: %+v, want the row's", l.Entries)
+	}
+	must(t, f.st.PutLayerTOC(ctx, &index.LayerTOC{Digest: f.sdistD, Kind: "tar+gzip", Entries: 1, TOC: []byte("not zstd")}))
+	decodeJSON(t, f.do(http.MethodGet, base, "", admin), http.StatusOK, &l)
+	if len(l.Entries) != len(sdistEntries) {
+		t.Errorf("entries after a row that does not decode: %d, want the layer's %d", len(l.Entries), len(sdistEntries))
+	}
+	if row, err = f.st.GetLayerTOC(ctx, f.sdistD); err != nil || row.Entries != len(sdistEntries) {
+		t.Errorf("the row built again: %+v, %v", row, err)
+	}
+	// A read of a row unused for over an hour moves its used_at; one used just now does not write.
+	stale := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	must(t, f.st.TouchLayerTOC(ctx, f.sdistD, stale))
+	wantStatus(t, f.do(http.MethodGet, base, "", admin), http.StatusOK)
+	if row, err = f.st.GetLayerTOC(ctx, f.sdistD); err != nil || !row.UsedAt.After(stale.Add(time.Hour)) {
+		t.Errorf("used_at after a read: %v, want now, not %v", row.UsedAt, stale)
+	}
+}
+
+func TestTOCRoundTrip(t *testing.T) {
+	in := []archive.Entry{{Index: 0, Path: "../x", Type: archive.TypeSymlink, LinkTarget: "/etc", Offset: 512, Whiteout: archive.WhiteoutNone},
+		{Index: 1, Path: "a/.wh..wh..opq", Type: archive.TypeFile, Whiteout: archive.WhiteoutOpaque, Size: 0, Offset: 1536}}
+	b, err := encodeTOC(in)
+	must(t, err)
+	out, err := decodeTOC(b)
+	must(t, err)
+	if len(out) != 2 || out[0] != in[0] || out[1] != in[1] {
+		t.Errorf("decodeTOC(encodeTOC(x)) = %+v, want %+v", out, in)
+	}
 }
