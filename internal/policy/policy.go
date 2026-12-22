@@ -585,4 +585,5 @@ const (
 	SurfacePrefetch = "prefetch"
 	SurfacePull     = "pull"
 	SurfacePush     = "push"
+	SurfaceBrowse   = "browse"
 )
