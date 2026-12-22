@@ -2,10 +2,13 @@ package archive
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/crc32"
 	"io"
 
 	"github.com/klauspost/compress/zstd"
@@ -19,11 +22,21 @@ import (
 type Checkpoint struct {
 	In  int64
 	Out int64
+	// Bits and Window are a checkpoint inside a gzip member, at a deflate block's start: the bits
+	// of the byte at In that are the block before's, and the 32 KiB of output before Out that the
+	// block may refer to. A member's start has neither.
+	Bits   uint8
+	Window []byte
 }
 
 // CheckpointGap is the least uncompressed bytes between two checkpoints a pass reports: a file
 // read decompresses at most this much before its data, and a layer of small members keeps a few.
-const CheckpointGap = 256 << 10
+// WindowGap is the least before a checkpoint with a window, which weighs 32 KiB: 0.8% of the
+// layer's uncompressed size at most.
+const (
+	CheckpointGap = 256 << 10
+	WindowGap     = 4 << 20
+)
 
 // DecompressFrom gives the uncompressed stream of a layer of kind from the checkpoint at, r
 // reading the layer from at.In, and what closes it; at the zero Checkpoint, from the start.
@@ -39,7 +52,7 @@ func DecompressFrom(r io.Reader, kind Kind, at Checkpoint, onCheckpoint func(Che
 		if err != nil {
 			return nil, nil, err
 		}
-		return g, func() { _ = g.z.Close() }, nil
+		return g, func() {}, nil
 	case KindTarZstd:
 		z, err := newZstdFrames(r, at, onCheckpoint)
 		if err != nil {
@@ -73,10 +86,19 @@ func (c *countingReader) ReadByte() (byte, error) {
 }
 
 // gzipMembers reads the members of a gzip stream one after the other, as gzip.Reader does with
-// Multistream, and tells where each one starts.
+// Multistream, and tells where each one starts. Deep, it reads each member with its own inflater,
+// and tells too where a deflate block starts inside one, with its window: a pass that keeps
+// checkpoints, and a read from a checkpoint inside a member, are deep.
 type gzipMembers struct {
 	src       *countingReader
-	z         *gzip.Reader
+	deep      bool
+	z         *gzip.Reader // not deep: the reader of every member
+	cur       io.Reader    // the member being read; nil between members
+	fl        *inflater    // deep: its inflater
+	flStart   int64        // where in src the inflater started
+	check     bool         // deep: the member was read from its start, its trailer is checked
+	crc       hash.Hash32
+	size      uint32
 	base, out int64 // the checkpoint read from; the uncompressed bytes so far
 	last      int64 // the Out of the last checkpoint told
 	on        func(Checkpoint)
@@ -84,13 +106,103 @@ type gzipMembers struct {
 }
 
 func newGzipMembers(r io.Reader, at Checkpoint, on func(Checkpoint)) (*gzipMembers, error) {
-	src := &countingReader{r: bufio.NewReaderSize(r, 64<<10)}
-	z, err := gzip.NewReader(src)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	g := &gzipMembers{src: &countingReader{r: bufio.NewReaderSize(r, 64<<10)}, deep: on != nil || at.Window != nil,
+		base: at.In, out: at.Out, last: at.Out, on: on, crc: crc32.NewIEEE()}
+	if at.Window != nil { // inside a member: its inflater from the checkpoint's bit, unchecked
+		fl, err := newInflater(g.src, uint(at.Bits), at.Window, at.Out)
+		if err != nil {
+			return nil, err
+		}
+		g.startInflater(fl, 0)
+		return g, nil
 	}
-	z.Multistream(false)
-	return &gzipMembers{src: src, z: z, base: at.In, out: at.Out, last: at.Out, on: on}, nil
+	if err := g.next(); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = fmt.Errorf("%w: gzip: an empty stream", ErrCorrupt)
+		}
+		return nil, err
+	}
+	return g, nil
+}
+
+// startInflater makes fl, which started at src's offset start, the member being read.
+func (g *gzipMembers) startInflater(fl *inflater, start int64) {
+	g.fl, g.flStart, g.cur, g.check = fl, start, fl, false
+	if g.on != nil {
+		fl.onBlock = func(bit, out int64, window []byte) {
+			if out-g.last < WindowGap {
+				return
+			}
+			abs := g.base*8 + start*8 + bit
+			g.on(Checkpoint{In: abs / 8, Bits: uint8(abs % 8), Out: out, Window: bytes.Clone(window)}) // #nosec G115 -- 0 to 7
+			g.last = out
+		}
+	}
+}
+
+// next starts the next member, telling its start; io.EOF at the stream's end.
+func (g *gzipMembers) next() error {
+	start := g.src.n
+	if err := g.startMember(); err != nil {
+		return err
+	}
+	if g.on != nil && g.out-g.last >= CheckpointGap {
+		g.on(Checkpoint{In: g.base + start, Out: g.out})
+		g.last = g.out
+	}
+	return nil
+}
+
+// startMember reads the next member's header and starts its reader.
+func (g *gzipMembers) startMember() error {
+	if !g.deep {
+		var err error
+		if g.z == nil {
+			g.z, err = gzip.NewReader(g.src)
+		} else {
+			err = g.z.Reset(g.src)
+		}
+		switch {
+		case errors.Is(err, io.EOF):
+			return io.EOF
+		case err != nil:
+			return fmt.Errorf("%w: %w", ErrCorrupt, err)
+		}
+		g.z.Multistream(false)
+		g.cur = g.z
+		return nil
+	}
+	if err := gzipHeader(g.src); err != nil {
+		return err
+	}
+	fl, err := newInflater(g.src, 0, nil, g.out)
+	if err != nil {
+		return err
+	}
+	g.startInflater(fl, g.src.n)
+	g.check, g.size = true, 0
+	g.crc.Reset()
+	return nil
+}
+
+// endMember reads a deep member's trailer, after its last block: its CRC-32 and size, checked
+// when the member was read from its start.
+func (g *gzipMembers) endMember() error {
+	fl := g.fl
+	fl.drop(fl.nb % 8)
+	crc, err := fl.take(32)
+	if err != nil {
+		return fmt.Errorf("%w: gzip: the member's trailer: %w", ErrCorrupt, err)
+	}
+	size, err := fl.take(32)
+	if err != nil {
+		return fmt.Errorf("%w: gzip: the member's trailer: %w", ErrCorrupt, err)
+	}
+	// #nosec G115 -- crc and size are 32 bits taken
+	if g.check && (uint32(crc) != g.crc.Sum32() || uint32(size) != g.size) {
+		return fmt.Errorf("%w: gzip: a member's CRC-32 or size does not match its data", ErrCorrupt)
+	}
+	return nil
 }
 
 func (g *gzipMembers) Read(p []byte) (int, error) {
@@ -98,28 +210,94 @@ func (g *gzipMembers) Read(p []byte) (int, error) {
 		if g.err != nil {
 			return 0, g.err
 		}
-		n, err := g.z.Read(p)
-		g.out += int64(n)
-		if !errors.Is(err, io.EOF) {
-			return n, err
+		if g.cur == nil {
+			g.err = g.next()
+			continue
 		}
-		start := g.src.n
-		switch rerr := g.z.Reset(g.src); {
-		case errors.Is(rerr, io.EOF):
-			g.err = io.EOF
-		case rerr != nil:
-			g.err = fmt.Errorf("%w: %w", ErrCorrupt, rerr)
-		default:
-			g.z.Multistream(false)
-			if g.on != nil && g.out-g.last >= CheckpointGap {
-				g.on(Checkpoint{In: g.base + start, Out: g.out})
-				g.last = g.out
+		n, err := g.cur.Read(p)
+		g.out += int64(n)
+		if g.deep && g.check {
+			_, _ = g.crc.Write(p[:n])
+			g.size += uint32(n) // #nosec G115 -- ISIZE is the size modulo 2^32
+		}
+		switch {
+		case errors.Is(err, io.EOF):
+			if g.deep {
+				g.err = g.endMember()
 			}
+			g.cur = nil
+		case err != nil:
+			g.err = err
 		}
 		if n > 0 {
 			return n, nil
 		}
 	}
+}
+
+// gzipHeader reads a gzip member's header (RFC 1952 2.3), its CRC checked when it has one; io.EOF
+// where none starts.
+func gzipHeader(src *countingReader) error {
+	sum := crc32.NewIEEE()
+	read := func(n int64, what string) error {
+		if _, err := io.CopyN(sum, src, n); err != nil {
+			return fmt.Errorf("%w: gzip: a member's %s: %w", ErrCorrupt, what, io.ErrUnexpectedEOF)
+		}
+		return nil
+	}
+	var h [10]byte
+	if n, err := io.ReadFull(src, h[:]); n == 0 && errors.Is(err, io.EOF) {
+		return io.EOF
+	} else if err != nil {
+		return fmt.Errorf("%w: gzip: a member's header: %w", ErrCorrupt, io.ErrUnexpectedEOF)
+	}
+	_, _ = sum.Write(h[:])
+	// The reserved flags are not refused: gzip.Reader reads them, and so the walks did.
+	if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 {
+		return fmt.Errorf("%w: gzip: %w", ErrCorrupt, gzip.ErrHeader)
+	}
+	flg := h[3]
+	if err := gzipOptional(src, flg, sum, read); err != nil {
+		return err
+	}
+	if flg&2 != 0 { // FHCRC: the low 16 bits of the header's CRC-32
+		var c [2]byte
+		if _, err := io.ReadFull(src, c[:]); err != nil {
+			return fmt.Errorf("%w: gzip: a member's header CRC: %w", ErrCorrupt, io.ErrUnexpectedEOF)
+		}
+		if binary.LittleEndian.Uint16(c[:]) != uint16(sum.Sum32()) { // #nosec G115 -- its low 16 bits
+			return fmt.Errorf("%w: gzip: %w", ErrCorrupt, gzip.ErrHeader)
+		}
+	}
+	return nil
+}
+
+// gzipOptional reads a header's optional fields its flags name, but its CRC: the extra field, the
+// name and the comment, each into sum.
+func gzipOptional(src *countingReader, flg byte, sum hash.Hash32, read func(int64, string) error) error {
+	if flg&4 != 0 { // FEXTRA
+		var xlen [2]byte
+		if _, err := io.ReadFull(src, xlen[:]); err != nil {
+			return fmt.Errorf("%w: gzip: a member's extra field: %w", ErrCorrupt, io.ErrUnexpectedEOF)
+		}
+		_, _ = sum.Write(xlen[:])
+		if err := read(int64(binary.LittleEndian.Uint16(xlen[:])), "extra field"); err != nil {
+			return err
+		}
+	}
+	for _, bit := range []byte{8, 16} { // FNAME, FCOMMENT: zero-terminated
+		for flg&bit != 0 {
+			c, err := src.ReadByte()
+			if err != nil {
+				return fmt.Errorf("%w: gzip: a member's name or comment: %w", ErrCorrupt, io.ErrUnexpectedEOF)
+			}
+			_, _ = sum.Write([]byte{c})
+			if c == 0 {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // The magic numbers of a zstd frame and of a skippable frame (RFC 8878, 3.1.1 and 3.1.2).

@@ -161,23 +161,24 @@ func TestServeEntryAtFails(t *testing.T) {
 
 // TestCheckpointCodec: checkpoints read back as written; the last at or before an offset is found.
 func TestCheckpointCodec(t *testing.T) {
-	cps := []archive.Checkpoint{{In: 10, Out: 100}, {In: 30, Out: 400}, {In: 31, Out: 1 << 40}}
-	if got := decodeCheckpoints(encodeCheckpoints(cps)); len(got) != 3 || got[2] != cps[2] {
+	cps := []archive.Checkpoint{{In: 10, Out: 100}, {In: 30, Out: 400, Bits: 5, Window: []byte("the window")}, {In: 31, Out: 1 << 40}}
+	got := decodeCheckpoints(encodeCheckpoints(cps))
+	if len(got) != 3 || got[1].Bits != 5 || string(got[1].Window) != "the window" || got[2].Out != 1<<40 || got[2].Window != nil {
 		t.Errorf("round trip: %+v", got)
 	}
 	if decodeCheckpoints([]byte{5, 1}) != nil || decodeCheckpoints(nil) != nil {
 		t.Error("a broken encoding reads")
 	}
-	for off, want := range map[int64]archive.Checkpoint{0: {}, 99: {}, 100: cps[0], 399: cps[0], 400: cps[1], 1 << 41: cps[2]} {
-		if got := lastBefore(cps, off); got != want {
-			t.Errorf("lastBefore(%d) = %+v, want %+v", off, got, want)
+	for off, want := range map[int64]int64{0: 0, 99: 0, 100: 100, 399: 100, 400: 400, 1 << 41: 1 << 40} {
+		if got := lastBefore(cps, off); got.Out != want {
+			t.Errorf("lastBefore(%d) = %+v, want the one at %d", off, got, want)
 		}
 	}
 	h := &handler{tocs: newTOCMemory(1 << 20)}
 	d := ocispec.Descriptor{Digest: digest.FromString("x")}
 	h.keepCheckpoints(d, cps[1:])
 	h.keepCheckpoints(d, cps[:2])
-	if got := h.checkpointsOf(d); len(got) != 3 || got[0] != cps[0] {
+	if got := h.checkpointsOf(d); len(got) != 3 || got[0].Out != cps[0].Out || string(got[1].Window) != "the window" {
 		t.Errorf("kept %+v, want the union in order", got)
 	}
 }
@@ -193,5 +194,46 @@ func TestGetLayerFileSeeks(t *testing.T) {
 	reads := f.fake.OpenBlobs()
 	if last := reads[len(reads)-1]; last.Digest != f.sdistD || !strings.HasPrefix(last.Range, "bytes=0-") {
 		t.Errorf("the file was read by %+v, want a range from the layer's only checkpoint", last)
+	}
+}
+
+// TestServeEntryAtInsideMember: a file near the end of a layer of one gzip member, most images'
+// layers, is read from a checkpoint inside the member, with its window, not from the start.
+func TestServeEntryAtInsideMember(t *testing.T) {
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	files := map[string][]byte{}
+	for i := range 12 {
+		name := "f" + strconv.Itoa(i)
+		files[name] = bytes.Repeat([]byte(name+": not much alike, line "+strconv.Itoa(i*i)+"\n"), 1<<20/30+i*1000)
+		for j := range files[name] {
+			files[name][j] ^= byte(j * i % 7)
+		}
+		must(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(files[name])), Typeflag: tar.TypeReg}))
+		_, err := tw.Write(files[name])
+		must(t, err)
+	}
+	must(t, tw.Close())
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, err := zw.Write(raw.Bytes())
+	must(t, err)
+	must(t, zw.Close())
+	h, b, d, fake := seekHandler(t, gz.Bytes(), "application/vnd.oci.image.layer.v1.tar+gzip")
+	var entries []archive.Entry
+	must(t, h.walkLayer(context.Background(), b, d, func(e archive.Entry, _ io.Reader) error { entries = append(entries, e); return nil }))
+	cps := h.checkpointsOf(d)
+	if len(cps) < 2 || cps[0].Window == nil {
+		t.Fatalf("the pass kept %d checkpoints, want windows every 4 MiB of %d", len(cps), raw.Len())
+	}
+	last := entries[len(entries)-1]
+	before := len(fake.OpenBlobs())
+	got, err := readAt(t, h, b, d, archive.KindTarGzip, last)
+	if err != nil || !bytes.Equal(got, files[last.Path]) {
+		t.Fatalf("%s: %d bytes, %v", last.Path, len(got), err)
+	}
+	at := lastBefore(cps, last.Offset)
+	if reads := fake.OpenBlobs()[before:]; at.In == 0 || len(reads) != 1 || !strings.HasPrefix(reads[0].Range, "bytes="+strconv.FormatInt(at.In, 10)+"-") {
+		t.Errorf("read %+v, want one range from the checkpoint at %d", reads, at.In)
 	}
 }
