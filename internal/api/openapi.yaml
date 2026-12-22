@@ -3579,6 +3579,13 @@ components:
         owner: {type: string, description: "A service account's owner, user:<uid> or group:<name>; absent for every other kind."}
         ownerName: {type: string, description: The name of a user owner.}
         ownerDisabled: {type: boolean, description: "A user owner is disabled; the service account is not, for that, unless auth.serviceAccounts.onOwnerDisabled is disable."}
+        groups:
+          type: array
+          description: >-
+            The user's groups that count now, from its identity's latest OIDC login (docs/spec/rbac.md
+            §8), as whoami answers the caller its own: through which groups a group's bindings reach the
+            user. Absent when none counts. They move no revision.
+          items: {type: string}
     UserList:
       type: object
       required: [users]
@@ -3716,11 +3723,25 @@ components:
         mask: {type: string, description: "<format>/<repo>, each a name or *."}
     CIPolicyList:
       type: object
-      required: [policies]
+      required: [issuers, policies]
       properties:
+        issuers:
+          type: array
+          description: >-
+            The issuers of the server's auth.ci.issuers, in its order: the names a policy's issuer
+            may take, and the platform of each, whose claims a policy may name (docs/spec/rbac.md
+            §11). Their URLs, audiences and CA files stay out.
+          items: {$ref: "#/components/schemas/CIIssuer"}
         policies:
           type: array
           items: {$ref: "#/components/schemas/CIPolicy"}
+    CIIssuer:
+      type: object
+      description: An issuer of auth.ci.issuers, as a policy names it.
+      required: [name, platform]
+      properties:
+        name: {type: string, description: "The issuer's name: a policy's issuer, and the <issuer> of the principal ci:<issuer>/<project>."}
+        platform: {type: string, enum: [github, gitlab], description: The CI platform of its tokens.}
     Binding:
       type: object
       required: [id, principal, role, repoMask, createdAt]

@@ -4,8 +4,12 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/lajstrom/lajstrom/internal/auth"
+	"github.com/lajstrom/lajstrom/internal/index"
 )
 
 // TestUsersAPI goes through a user's life over the API: created, read by name and by uid,
@@ -24,7 +28,7 @@ func TestUsersAPI(t *testing.T) {
 	for _, target := range []string{"/api/v1/users/alice", "/api/v1/users/" + u.UID} {
 		var got auth.User
 		decodeJSON(t, f.do(http.MethodGet, target, "", admin), http.StatusOK, &got)
-		if got != u {
+		if !cmp.Equal(got, u) {
 			t.Errorf("GET %s = %+v, want %+v", target, got, u)
 		}
 	}
@@ -185,5 +189,42 @@ func (f *fixture) wantUserAudit(t *testing.T, uid string) {
 	}
 	if n := len(auditOf(t, f.st, auth.ActionUserCreate)); n != 2 {
 		t.Errorf("%d user.create events, want 2", n)
+	}
+}
+
+// TestUserGroups: the admin sees a user's groups that count now, from its identity's latest
+// OIDC login, in the list and in the user; a login that lapsed, and a user without an identity,
+// have none.
+func TestUserGroups(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.addUsers(t, "alice", "bob")
+	ctx := context.Background()
+	u, err := f.st.GetUser(ctx, "alice")
+	must(t, err)
+	id := index.Identity{UserID: u.ID, Issuer: "https://idp", Subject: "a"}
+	must(t, f.st.CreateIdentity(ctx, &id))
+	for _, tt := range []struct {
+		name   string
+		expiry time.Time
+		want   []string
+	}{
+		{"a login that counts", testNow.Add(time.Hour), []string{"dev", "ops"}},
+		{"a login that lapsed", testNow.Add(-time.Minute), nil},
+	} {
+		must(t, f.st.SetIdentityGroups(ctx, id.ID, []string{"ops", "dev"}, testNow, tt.expiry))
+		var one auth.User
+		decodeJSON(t, f.do(http.MethodGet, "/api/v1/users/alice", "", admin), http.StatusOK, &one)
+		var list UserList
+		decodeJSON(t, f.do(http.MethodGet, "/api/v1/users", "", admin), http.StatusOK, &list)
+		got := map[string][]string{}
+		for _, u := range list.Users {
+			got[u.Name] = u.Groups
+		}
+		if d := cmp.Diff(tt.want, one.Groups); d != "" {
+			t.Errorf("%s: the user's groups (-want +got)\n%s", tt.name, d)
+		}
+		if d := cmp.Diff(tt.want, got["alice"]); d != "" || got["bob"] != nil {
+			t.Errorf("%s: the list's groups of alice (-want +got)\n%s; of bob %q", tt.name, d, got["bob"])
+		}
 	}
 }

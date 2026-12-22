@@ -100,6 +100,11 @@ func checkCIPolicyReads(t *testing.T, f *fixture, etag string) {
 	if len(list.Policies) != 2 || list.Policies[0].Source != "config" || list.Policies[1].Name != "acme-read" {
 		t.Errorf("GET = %+v", list)
 	}
+	// The issuers a policy may name, by name and platform: no URL of the configuration.
+	raw := f.do(http.MethodGet, "/api/v1/ci/policies", "", admin).Body.String()
+	if len(list.Issuers) != 1 || list.Issuers[0] != (CIIssuer{Name: "github", Platform: "github"}) || strings.Contains(raw, "token.actions") {
+		t.Errorf("the issuers = %+v in %s", list.Issuers, raw)
+	}
 	var p ci.Policy
 	rr := f.do(http.MethodGet, "/api/v1/ci/policies/from-config", "", admin)
 	decodeJSON(t, rr, http.StatusOK, &p)

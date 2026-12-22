@@ -76,6 +76,11 @@ type User struct {
 	Owner         string `json:"owner,omitempty"`
 	OwnerName     string `json:"ownerName,omitempty"`
 	OwnerDisabled bool   `json:"ownerDisabled,omitempty"`
+	// Groups are the user's groups that count now, from its identity's latest OIDC login, as
+	// whoami answers the user its own (UserGroups): Get and List fill them, the admin's view of
+	// which users a group's bindings reach. Left out when none counts. Like LastSeenAt, they move
+	// no revision.
+	Groups []string `json:"groups,omitempty"`
 	// ID and Revision are the row's, which the API's ETag names (docs/api.md, Revisions); not
 	// shown.
 	ID       int64 `json:"-"`
@@ -317,13 +322,41 @@ func ownerOf(ctx context.Context, r index.Reader, owner string) (string, error) 
 	return "", invalidf("owner: %q is neither user:<name> nor group:<name>", owner)
 }
 
-// Get returns the user called name.
+// Get returns the user called name, with its groups.
 func (s *Users) Get(ctx context.Context, name string) (*User, error) {
 	row, err := s.Index.GetUser(ctx, name)
 	if err != nil {
 		return nil, userError("get", name, err)
 	}
-	return s.resource(ctx, s.Index, row, nil)
+	u, err := s.resource(ctx, s.Index, row, nil)
+	if err != nil {
+		return nil, err
+	}
+	one := []User{*u}
+	if err := s.withGroups(ctx, one); err != nil {
+		return nil, err
+	}
+	return &one[0], nil
+}
+
+// withGroups gives each of users its groups that count now, as UserGroups does, from one read of
+// every identity's groups.
+func (s *Users) withGroups(ctx context.Context, users []User) error {
+	rows, err := s.Index.ListIdentityGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("auth: the users' groups: %w", err)
+	}
+	now := s.now()
+	byUser := map[int64][]string{}
+	for _, g := range rows {
+		if g.ExpiresAt != nil && now.Before(*g.ExpiresAt) {
+			byUser[g.UserID] = append(byUser[g.UserID], g.Name)
+		}
+	}
+	for i := range users {
+		users[i].Groups = byUser[users[i].ID]
+	}
+	return nil
 }
 
 // List returns the users of kind, local, oidc or service, or every user when kind is "", ordered
@@ -352,6 +385,9 @@ func (s *Users) List(ctx context.Context, kind string) ([]User, error) {
 			return nil, fmt.Errorf("auth: list users: %w", err)
 		}
 		users = append(users, *u)
+	}
+	if err := s.withGroups(ctx, users); err != nil {
+		return nil, err
 	}
 	return users, nil
 }

@@ -49,16 +49,16 @@ func TestCORS(t *testing.T) {
 	}{
 		{name: "a read of the API from the listed origin", origins: []string{uiOrigin}, method: http.MethodGet,
 			path: "/api/v1/repos", origin: uiOrigin, status: http.StatusNoContent, reached: true, allow: true, vary: true,
-			expose: "Date, Retry-After, WWW-Authenticate, X-Request-Id"},
+			expose: "Date, ETag, Retry-After, WWW-Authenticate, X-Request-Id"},
 		{name: "the build from the listed origin", origins: []string{uiOrigin}, method: http.MethodGet,
-			path: "/-/version", origin: uiOrigin, status: http.StatusOK, allow: true, vary: true, expose: "Date, Retry-After, WWW-Authenticate, X-Request-Id"},
+			path: "/-/version", origin: uiOrigin, status: http.StatusOK, allow: true, vary: true, expose: "Date, ETag, Retry-After, WWW-Authenticate, X-Request-Id"},
 		{name: "a preflight from the listed origin", origins: []string{"http://localhost:5173", uiOrigin}, method: http.MethodOptions,
 			path: "/api/v1/users/alice/tokens/7", origin: uiOrigin, header: preflight, status: http.StatusNoContent, allow: true, vary: true},
 		{name: "a preflight of a path that is no endpoint", origins: []string{uiOrigin}, method: http.MethodOptions,
 			path: "/api/v2/nothing", origin: uiOrigin, header: preflight, status: http.StatusNoContent, allow: true, vary: true},
 		{name: "an OPTIONS from the listed origin that is no preflight", origins: []string{uiOrigin}, method: http.MethodOptions,
 			path: "/api/v1/info", origin: uiOrigin, status: http.StatusNotFound, reached: true, allow: true, vary: true,
-			expose: "Date, Retry-After, WWW-Authenticate, X-Request-Id"},
+			expose: "Date, ETag, Retry-After, WWW-Authenticate, X-Request-Id"},
 		{name: "a preflight from an origin not listed", origins: []string{uiOrigin}, method: http.MethodOptions,
 			path: "/api/v1/repos", origin: "https://evil.test", header: preflight, status: http.StatusNotFound, reached: true, vary: true},
 		{name: "a preflight from an origin that differs in its port", origins: []string{uiOrigin}, method: http.MethodOptions,
@@ -110,7 +110,7 @@ func TestCORS(t *testing.T) {
 			isPreflight := tt.allow && tt.header != nil
 			for k, want := range map[string]string{
 				"Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE",
-				"Access-Control-Allow-Headers": "Authorization, Content-Type, DPoP",
+				"Access-Control-Allow-Headers": "Authorization, Content-Type, DPoP, If-Match",
 				"Access-Control-Max-Age":       "600",
 			} {
 				if !isPreflight {
