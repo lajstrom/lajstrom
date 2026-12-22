@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"context"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/lajstrom/lajstrom/internal/archive"
@@ -75,6 +77,11 @@ type browsed struct {
 	// index is an image index asked for without ?platform= (an oci repo): GET …/layers answers its
 	// manifests, every other route 400.
 	index *ocispec.Index
+	// rr is the OCI repository; top and topRaw the manifest or index the request resolved to,
+	// with its bytes as the registry holds them (GET …/archive).
+	rr     provider.Repository
+	top    ocispec.Descriptor
+	topRaw []byte
 }
 
 // needManifest is 400 naming the platforms when b is an index without ?platform=.
@@ -121,7 +128,8 @@ func (h *handler) browseVersion(w http.ResponseWriter, r *http.Request) (*browse
 	if err != nil {
 		return nil, err
 	}
-	b := &browsed{repo: repo, pkg: pkg, v: v, prov: prov, name: name}
+	b := &browsed{repo: repo, pkg: pkg, v: v, prov: prov, name: name, rr: rr,
+		top: ocispec.Descriptor{MediaType: e.MediaType, Digest: v.Digest, Size: e.Size}, topRaw: e.Manifest}
 	if err := json.Unmarshal(e.Manifest, &b.m); err != nil {
 		return nil, fmt.Errorf("api: the manifest %s: %w", v.Digest, err)
 	}
@@ -178,10 +186,12 @@ func (h *handler) browseImage(w http.ResponseWriter, r *http.Request) (*browsed,
 		return nil, err
 	}
 	b.v = index.Version{Version: ref, Digest: desc.Digest}
+	b.rr, b.top, b.topRaw = rr, desc, raw
 	if imageIndex(desc.MediaType) {
 		if desc, raw, err = h.pickPlatform(r, rr, b, raw, what); err != nil || b.index != nil {
 			return b, err
 		}
+		b.top, b.topRaw = desc, raw
 	}
 	if !imageManifest(desc.MediaType) {
 		return nil, &clientError{msg: fmt.Sprintf("%s is %s: browsing reads image manifests", what, desc.MediaType), err: format.ErrUnsupported}
@@ -1098,4 +1108,144 @@ func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (
 		h.log.Warn("api: a layer's table of contents not stored", "digest", d.Digest, "error", err)
 	}
 	return entries, truncated, nil
+}
+
+// getArchive answers GET …/versions/{version}/archive: the version whole as an OCI image layout in
+// a tar (oci-layout, index.json, blobs/sha256/…), the blobs as the registry holds them, streamed:
+// the variant's manifest, or in an oci repo the image index with every manifest of it (one with
+// ?platform=), with their configs and layers. index.json names the top manifest with the version
+// as org.opencontainers.image.ref.name. An encrypted layer is 501 for now.
+func (h *handler) getArchive(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(w, r)
+	if err != nil {
+		return 0, nil, err
+	}
+	ctx := r.Context()
+	blobs, manifests, err := h.archiveBlobs(ctx, b)
+	if err != nil {
+		return 0, nil, err
+	}
+	done, ok := h.pass(w, r)
+	if !ok {
+		return 0, nil, nil
+	}
+	defer done()
+	top := b.top
+	top.Annotations = map[string]string{ocispec.AnnotationRefName: b.v.Version}
+	layoutIndex, err := json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{top}})
+	if err != nil {
+		return 0, nil, err
+	}
+	hdr := w.Header()
+	hdr.Set("Content-Type", "application/x-tar")
+	hdr.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeFilename(
+		strings.ReplaceAll(b.pkg.Name, "/", "_")+"-"+strings.ReplaceAll(b.v.Version, ":", "_")+".oci.tar", b.v.Digest)}))
+	w.WriteHeader(http.StatusOK)
+	tw := tar.NewWriter(w)
+	put := func(name string, data []byte) error {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
+			return err
+		}
+		_, err := tw.Write(data)
+		return err
+	}
+	err = put("oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`))
+	if err == nil {
+		err = put("index.json", layoutIndex)
+	}
+	for _, d := range manifests {
+		if err == nil {
+			err = put("blobs/"+d.desc.Digest.Algorithm().String()+"/"+d.desc.Digest.Encoded(), d.raw)
+		}
+	}
+	for _, d := range blobs {
+		if err == nil {
+			err = h.archiveBlob(ctx, tw, b, d)
+		}
+	}
+	if err == nil {
+		err = tw.Close()
+	}
+	if err != nil && ctx.Err() == nil {
+		// The status is out: the tar ends short, which a reader of it sees.
+		h.log.Warn("api: an archive's stream broke", "digest", b.v.Digest, "error", err)
+	}
+	return 0, nil, nil
+}
+
+// rawManifest is a manifest of an archive with its bytes.
+type rawManifest struct {
+	desc ocispec.Descriptor
+	raw  []byte
+}
+
+// archiveBlobs lists what an archive of b holds: the manifests (the top one, and an index's), and
+// the configs and layers they name, each once, in order. An encrypted layer is 501.
+func (h *handler) archiveBlobs(ctx context.Context, b *browsed) ([]ocispec.Descriptor, []rawManifest, error) {
+	manifests := []rawManifest{{desc: b.top, raw: b.topRaw}}
+	images := []ocispec.Manifest{b.m}
+	if b.index != nil {
+		images = nil
+		fetched := map[digest.Digest]bool{}
+		for _, m := range b.index.Manifests {
+			if fetched[m.Digest] {
+				continue
+			}
+			fetched[m.Digest] = true
+			raw, err := h.fetchManifest(ctx, b.rr, m, fmt.Sprintf("the manifest %s of the index %s", m.Digest, b.top.Digest))
+			if err != nil {
+				return nil, nil, err
+			}
+			manifests = append(manifests, rawManifest{desc: m, raw: raw})
+			if imageManifest(m.MediaType) {
+				var im ocispec.Manifest
+				if err := json.Unmarshal(raw, &im); err != nil {
+					return nil, nil, fmt.Errorf("api: the manifest %s: %w", m.Digest, err)
+				}
+				images = append(images, im)
+			}
+		}
+	}
+	seen := map[digest.Digest]bool{}
+	for _, m := range manifests {
+		seen[m.desc.Digest] = true
+	}
+	var blobs []ocispec.Descriptor
+	for _, im := range images {
+		for _, d := range append([]ocispec.Descriptor{im.Config}, im.Layers...) {
+			if encrypted(d) {
+				return nil, nil, &clientError{msg: fmt.Sprintf("the layer %s is encrypted: an archive of an encrypted repo is not served yet", d.Digest),
+					err: format.ErrUnsupported}
+			}
+			if !seen[d.Digest] && d.Digest != "" {
+				seen[d.Digest] = true
+				blobs = append(blobs, d)
+			}
+		}
+	}
+	return blobs, manifests, nil
+}
+
+// archiveBlob writes the blob d into the archive, as the registry holds it; the empty JSON of an
+// OCI 1.1 config, which a registry need not hold, from its descriptor.
+func (h *handler) archiveBlob(ctx context.Context, tw *tar.Writer, b *browsed, d ocispec.Descriptor) error {
+	name := "blobs/" + d.Digest.Algorithm().String() + "/" + d.Digest.Encoded()
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: d.Size, Typeflag: tar.TypeReg}); err != nil {
+		return err
+	}
+	blob, err := b.prov.OpenBlob(ctx, b.name, d.Digest, "", false)
+	if errors.Is(err, provider.ErrNotFound) && d.Digest == ocispec.DescriptorEmptyJSON.Digest {
+		_, err = tw.Write(ocispec.DescriptorEmptyJSON.Data)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("the blob %s: %w", d.Digest, err)
+	}
+	defer func() { _ = blob.Body.Close() }()
+	n, err := io.Copy(tw, io.LimitReader(blob.Body, d.Size))
+	if err == nil && n != d.Size {
+		err = fmt.Errorf("the blob %s: %d bytes, the manifest says %d", d.Digest, n, d.Size)
+	}
+	return err
 }
