@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -720,4 +721,199 @@ func (h *handler) browseFailed(w http.ResponseWriter, r *http.Request, d ocispec
 		return 0, nil, nil
 	}
 	return 0, nil, err
+}
+
+// TreeList is the answer of GET …/versions/{version}/tree: a page of the merged view, each path
+// the image shows with the layer it comes from, by name. Truncated names the browse limit a pass
+// over a layer reached: the view is then of what was read.
+type TreeList struct {
+	Entries   []TreeEntry `json:"entries"`
+	Next      string      `json:"next,omitempty"`
+	Truncated string      `json:"truncated,omitempty"`
+}
+
+// TreeEntry is a path of the merged view: its name as the image shows it, the layer it comes from,
+// and its entry there.
+type TreeEntry struct {
+	Name  string `json:"name"`
+	Layer int    `json:"layer"`
+	LayerFile
+}
+
+// HiddenList is the answer of GET …/versions/{version}/hidden: a page of what the layers hold
+// that the merged view does not show, by name and layer.
+type HiddenList struct {
+	Hidden    []HiddenEntry `json:"hidden"`
+	Next      string        `json:"next,omitempty"`
+	Truncated string        `json:"truncated,omitempty"`
+}
+
+// HiddenEntry is a path of a layer that the merged view hides: the layer that hides it and how
+// (whiteout, opaque, replaced), and its entry in its layer (?entry= of …/layers/{digest}/file).
+type HiddenEntry struct {
+	Path     string `json:"path"`
+	Layer    int    `json:"layer"`
+	HiddenBy int    `json:"hiddenBy"`
+	How      string `json:"how"`
+	Entry    int    `json:"entry"`
+	Type     string `json:"type"`
+	Size     int64  `json:"size"`
+}
+
+// merged reads every layer of b once, in order, and merges them (archive.Merge). A layer Lajstrom
+// does not read as an archive is 409; one whose pass reaches a browse limit is merged as far as
+// it was read, and truncated names the first such limit.
+func (h *handler) merged(ctx context.Context, b *browsed) (tree []archive.Merged, hidden []archive.Hidden, truncated string, err error) {
+	layers := make([][]archive.Entry, len(b.m.Layers))
+	for i, d := range b.m.Layers {
+		err := h.walkLayer(ctx, b, d, func(e archive.Entry, _ io.Reader) error {
+			layers[i] = append(layers[i], e)
+			return nil
+		})
+		var le *archive.LimitError
+		switch {
+		case errors.As(err, &le):
+			if truncated == "" {
+				truncated = le.Limit
+			}
+		case err != nil:
+			return nil, nil, "", err
+		}
+	}
+	tree, hidden = archive.Merge(layers)
+	return tree, hidden, truncated, nil
+}
+
+// listTree answers GET …/tree[?prefix=]: a page of the merged view, the names that start with
+// ?prefix=, after the cursor's name.
+func (h *handler) listTree(_ http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := b.needManifest(); err != nil {
+		return 0, nil, err
+	}
+	limit, after, err := page(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	tree, _, truncated, err := h.merged(r.Context(), b)
+	if err != nil {
+		return 0, nil, err
+	}
+	prefix := r.URL.Query().Get("prefix")
+	out := TreeList{Entries: []TreeEntry{}, Truncated: truncated}
+	for _, m := range tree {
+		if m.Name <= after || !strings.HasPrefix(m.Name, prefix) {
+			continue
+		}
+		if len(out.Entries) == limit {
+			out.Next = base64.RawURLEncoding.EncodeToString([]byte(out.Entries[limit-1].Name))
+			break
+		}
+		out.Entries = append(out.Entries, TreeEntry{Name: m.Name, Layer: m.Layer, LayerFile: layerFile(m.Entry)})
+	}
+	return http.StatusOK, out, nil
+}
+
+// listHidden answers GET …/hidden: a page of what the merged view hides, by name and layer.
+func (h *handler) listHidden(_ http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := b.needManifest(); err != nil {
+		return 0, nil, err
+	}
+	limit, after, err := page(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	_, hidden, truncated, err := h.merged(r.Context(), b)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := HiddenList{Hidden: []HiddenEntry{}, Truncated: truncated}
+	for _, x := range hidden {
+		key := x.Name + "\x00" + strconv.Itoa(x.Layer)
+		if after != "" && (key == after || hiddenKeyLess(key, after)) {
+			continue
+		}
+		if len(out.Hidden) == limit {
+			last := out.Hidden[limit-1]
+			out.Next = base64.RawURLEncoding.EncodeToString([]byte(last.Path + "\x00" + strconv.Itoa(last.Layer)))
+			break
+		}
+		out.Hidden = append(out.Hidden, HiddenEntry{Path: x.Name, Layer: x.Layer, HiddenBy: x.HiddenBy, How: string(x.How),
+			Entry: x.Entry.Index, Type: string(x.Entry.Type), Size: x.Entry.Size})
+	}
+	return http.StatusOK, out, nil
+}
+
+// hiddenKeyLess orders the cursors of the hidden list as archive.Merge orders it: by name, then
+// by layer as a number.
+func hiddenKeyLess(a, b string) bool {
+	an, al, _ := strings.Cut(a, "\x00")
+	bn, bl, _ := strings.Cut(b, "\x00")
+	if an != bn {
+		return an < bn
+	}
+	ai, _ := strconv.Atoi(al)
+	bi, _ := strconv.Atoi(bl)
+	return ai < bi
+}
+
+// getTreeFile answers GET …/tree/file?path=: the bytes of a path as the image shows it, from the
+// layer that holds it there (Lajstrom-Layer); a hardlink serves its target in the merged view. A
+// path the view does not show is 404 (…/hidden lists what the layers hide).
+func (h *handler) getTreeFile(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	b, err := h.browseVersion(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := b.needManifest(); err != nil {
+		return 0, nil, err
+	}
+	p, ok := r.URL.Query()["path"]
+	if !ok || p[0] == "" {
+		return 0, nil, invalid("path: the path to read, as the image shows it")
+	}
+	tree, _, _, err := h.merged(r.Context(), b)
+	if err != nil {
+		return 0, nil, err
+	}
+	at := func(name string) (archive.Merged, bool) {
+		i := sort.Search(len(tree), func(i int) bool { return tree[i].Name >= name })
+		if i == len(tree) || tree[i].Name != name {
+			return archive.Merged{}, false
+		}
+		return tree[i], true
+	}
+	m, ok := at(archive.NameOf(p[0]))
+	if !ok {
+		return 0, nil, &clientError{msg: fmt.Sprintf("the image %s does not show %q: …/hidden lists what its layers hide", b.v.Digest, p[0]),
+			err: index.ErrNotFound}
+	}
+	asked := m.Entry.Index
+	if m.Entry.Type == archive.TypeHardlink {
+		to, ok := at(archive.NameOf(m.Entry.LinkTarget))
+		if !ok {
+			return 0, nil, &clientError{msg: fmt.Sprintf("%q is a hardlink to %q, which the image does not show", p[0], m.Entry.LinkTarget),
+				err: index.ErrConflict}
+		}
+		m = to
+	}
+	if m.Entry.Type != archive.TypeFile {
+		msg := fmt.Sprintf("%q is a %s in the image", p[0], m.Entry.Type)
+		if m.Entry.LinkTarget != "" {
+			msg += fmt.Sprintf(" to %q", m.Entry.LinkTarget)
+		}
+		return 0, nil, &clientError{msg: msg, err: index.ErrConflict}
+	}
+	d := b.m.Layers[m.Layer]
+	if err := h.serveEntry(w, r, b, d, m.Entry, asked); err != nil {
+		return h.browseFailed(w, r, d, err)
+	}
+	return 0, nil, nil
 }
