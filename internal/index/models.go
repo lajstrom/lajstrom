@@ -869,6 +869,20 @@ type FileMatch struct {
 	Package Package
 }
 
+// LayerTOC is the table of contents of an archive layer (layer_tocs; ADR 0039, #1446): its
+// entries' names and offsets, never the bytes of a file, keyed by the layer's plaintext digest and
+// shared by every repo that holds it. TOC is the entries as JSON lines, zstd-compressed, as the
+// API writes them; Truncated the browse limit the pass that built it reached, "" for none.
+type LayerTOC struct {
+	Digest    digest.Digest
+	Kind      string
+	Entries   int
+	Truncated string
+	TOC       []byte
+	BuiltAt   time.Time
+	UsedAt    time.Time
+}
+
 // Cache is a row of index_cache (derived): a rendered index document. It is called Cache, not
 // IndexCache, because the package name already says index.
 type Cache struct {

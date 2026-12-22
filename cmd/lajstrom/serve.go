@@ -192,6 +192,7 @@ func newServeCmd(a *app) *cobra.Command {
 				a.log.Info("reconcile loop off (reconcile.interval is 0)")
 			}
 			runs.wg.Go(func() { expireSessions(ctx, pipe, a.log, sessionExpiryInterval) })
+			runs.wg.Go(func() { pruneLayerTOCs(ctx, st, a.log, tocPruneInterval, c.Browse.TOCTTL) })
 			runs.wg.Go(func() { fillSummaries(ctx, st, a.log, summaryBatch) })
 			runs.wg.Go(func() { rep.Run(ctx) })
 			runs.wg.Go(func() { unwrapLater(ctx, a.log, ms.m, pending) }) // the data keys that did not open at the start
@@ -517,6 +518,41 @@ const sessionExpiryInterval = time.Minute
 // a failure is logged and the next tick tries again. A tick that ctx ends logs nothing: the
 // driver may answer a statement that ctx ended with ctx.Err() and no count even after it
 // committed (modernc.org/sqlite does, #637), so the rows are right and the count is unknown.
+// tocPruneInterval is how often each replica deletes the tables of contents of layers unused for
+// browse.tocTTL (index-schema.md, layer_tocs).
+const tocPruneInterval = time.Hour
+
+// defaultTOCTTL is browse.tocTTL when the file leaves it out.
+const defaultTOCTTL = 30 * 24 * time.Hour
+
+// pruneLayerTOCs deletes, every interval, the rows of layer_tocs unused for ttl (defaultTOCTTL
+// when 0): a cache the next GET builds again.
+func pruneLayerTOCs(ctx context.Context, st index.Store, log *slog.Logger, interval, ttl time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pruneLayerTOCsOnce(ctx, st, log, ttl, time.Now())
+	}
+}
+
+func pruneLayerTOCsOnce(ctx context.Context, st index.Store, log *slog.Logger, ttl time.Duration, now time.Time) {
+	if ttl <= 0 {
+		ttl = defaultTOCTTL
+	}
+	n, err := st.PruneLayerTOCs(ctx, now.Add(-ttl))
+	switch {
+	case err != nil && ctx.Err() == nil:
+		log.WarnContext(ctx, "tables of contents of layers not pruned", "error", err.Error())
+	case n > 0:
+		log.InfoContext(ctx, "tables of contents of layers pruned: unused for browse.tocTTL", "count", n, "tocTTL", ttl.String())
+	}
+}
+
 func expireSessions(ctx context.Context, pipe *ingest.Pipeline, log *slog.Logger, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()

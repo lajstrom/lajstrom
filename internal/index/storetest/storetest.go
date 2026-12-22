@@ -118,6 +118,7 @@ func Run(t *testing.T, open func(t *testing.T) index.Store) {
 		{"PolicySeen", testPolicySeen},
 		{"IndexCacheExpiry", testIndexCacheExpiry},
 		{"BlobMap", testBlobMap},
+		{"LayerTOC", testLayerTOC},
 		{"BlobMapFind", testBlobMapFind},
 		{"BlobMapSweep", testBlobMapSweep},
 		{"JournalState", testJournalState},

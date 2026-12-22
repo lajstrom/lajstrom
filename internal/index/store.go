@@ -276,6 +276,9 @@ type Reader interface {
 	// apt pool downloads and maven lookups go by file name.
 	FindFiles(ctx context.Context, repoID int64, name string) ([]FileMatch, error)
 
+	// GetLayerTOC returns the table of contents of the layer of plaintext digest d (layer_tocs;
+	// ADR 0039), ErrNotFound when none was built.
+	GetLayerTOC(ctx context.Context, d digest.Digest) (*LayerTOC, error)
 	// GetIndexCache returns the cached document of kind for a scope of a repo.
 	GetIndexCache(ctx context.Context, repoID int64, scope, kind string) (*Cache, error)
 	// IndexCacheGeneration returns the generation of a repo's rendered documents: 0 at first,
@@ -357,6 +360,13 @@ type Reader interface {
 // UpdatedAt where the table has it) when they are zero. Unique violations return an error
 // wrapping ErrConflict; updates and deletes of a missing id return one wrapping ErrNotFound.
 type Writer interface {
+	// PutLayerTOC stores t, replacing the row of its digest; BuiltAt and UsedAt are set to now
+	// when zero.
+	PutLayerTOC(ctx context.Context, t *LayerTOC) error
+	// TouchLayerTOC sets used_at of the row of d to at; a digest without a row is no error.
+	TouchLayerTOC(ctx context.Context, d digest.Digest, at time.Time) error
+	// PruneLayerTOCs deletes the rows unused since before, and returns how many.
+	PruneLayerTOCs(ctx context.Context, before time.Time) (int, error)
 	Reader
 
 	// Control plane.
