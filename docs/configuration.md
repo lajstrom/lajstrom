@@ -622,6 +622,23 @@ signed it; it never refuses a push for its label.
 | `attachments.keyless.identities[].subjectRegex` | regular expression | empty | none | A Go regular expression the subject alternative name must match instead, `^https://github\.com/acme/.*@refs/tags/v.*$`. Anchor it: unanchored, it matches anywhere in the name. |
 | `attachments.keyless.identities[].predicateTypes` | list | empty | none | The predicate types the identity is trusted for, as for a key; empty: every type. |
 
+### browse
+
+Browsing what a version holds, its layers and the files in them (#1446,
+[ADR 0039](adr/0039-browsing-what-an-artifact-holds.md), [api.md](api.md#browse-a-version-its-layers-and-the-files-in-them)).
+A pass reads a layer once, as a stream, and nothing is unpacked to disk; these bound one pass.
+
+| Key | Type | Default | Env | Description |
+| --- | --- | --- | --- | --- |
+| `browse.maxUnpacked` | bytes | `34359738368` (32 GiB) | none | The most a pass decompresses from one layer. A listing that reaches it is answered with what it read, `truncated: "maxUnpacked"`; a file past it is `422`. `0` means the default; must not be negative. |
+| `browse.maxRatio` | integer | `200` | none | The most a layer may grow when decompressed, as a multiple of its size: a few kilobytes that unpack to terabytes are a bomb, not an image. Reached, as `maxUnpacked`. `0` means the default; must not be negative. |
+| `browse.maxEntries` | integer | `1000000` | none | The most entries a pass reads from one layer. Reached, as `maxUnpacked` (`truncated: "maxEntries"`). `0` means the default. |
+| `browse.maxHeader` | bytes | `1048576` (1 MiB) | none | The largest headers of one entry: a tar header with its PAX and GNU long-name records, a zip entry's name and extra fields. A larger one ends the pass, as `maxUnpacked`. `0` means the default. |
+| `browse.passes` | integer | `2` | none | How many passes a replica runs at once; one principal runs one. Another is `429` with `Retry-After`. `0` means the default. |
+| `browse.syncSize` | bytes | `1073741824` (1 GiB) | none | A layer larger than this, without a table of contents yet, is indexed in the background: the request is `202` with `Retry-After`, and the next one finds the table. `0` means the default. |
+| `browse.memory` | bytes | `268435456` (256 MiB) | none | The replica's memory for the random-access checkpoints of `tar+gzip` layers and for the tables of contents of encrypted repos, least recently used first out. `0` means the default. |
+| `browse.tocTTL` | duration (`720h`) | `720h` (30 days) | none | How long a table of contents in `layer_tocs` is kept unused before the reconcile loop deletes it; the next `GET` builds it again. `0s` means the default. |
+
 ### policy
 
 The policy of [policy.md](policy.md) (#101): the server's policy key, which signs the verdicts
