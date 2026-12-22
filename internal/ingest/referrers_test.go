@@ -142,7 +142,7 @@ func referrerEnv(t *testing.T, api bool) (*env, *lockRecorder, ocispec.Descripto
 	must(t, err)
 	sig := []byte("signature")
 	must(t, rr.Push(t.Context(), ocispec.Descriptor{MediaType: "application/octet-stream", Digest: digest.FromBytes(sig), Size: int64(len(sig))}, bytes.NewReader(sig)))
-	rec.pushes = nil
+	rec.pushes, rec.locks = nil, nil // the subject's publish took the lock of its tag
 	return e, rec, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: res.Digest, Size: int64(len(raw))}
 }
 
