@@ -538,7 +538,10 @@ func TestZipLayerWholeBlobs(t *testing.T) {
 	f := newBrowseFixture(t, Options{})
 	b := &browsed{prov: wholeBlobs{f.fake}, name: "pypi/libs/requests"}
 	z := zipOfEntries(t, wheelEntries)
-	at := &blobAt{ctx: context.Background(), b: b, d: ocispec.Descriptor{Digest: f.wheelD, Size: int64(len(z))}}
+	d := ocispec.Descriptor{Digest: f.wheelD, Size: int64(len(z))}
+	at := &blobAt{open: func(off, n int64) (io.ReadCloser, error) {
+		return (&handler{}).openLayer(context.Background(), b, d, nil, off, n)
+	}}
 	p := make([]byte, 10)
 	if n, err := at.ReadAt(p, 5); n != 10 || err != nil || !bytes.Equal(p, z[5:15]) {
 		t.Fatalf("ReadAt(10 at 5): %d %q %v, want %q", n, p, err, z[5:15])

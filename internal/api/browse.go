@@ -418,7 +418,7 @@ func (h *handler) listLayers(w http.ResponseWriter, r *http.Request) (int, any, 
 		}
 		return http.StatusOK, out, nil
 	}
-	cfg := layerEntry(-1, b.m.Config)
+	cfg := layerEntry(-1, b.m.Config, false)
 	cfg.Archive = nil
 	out := LayerList{Variant: b.v.Variant, Digest: b.v.Digest.String(), MediaType: b.m.MediaType, ArtifactType: b.m.ArtifactType,
 		Config: &cfg, Layers: make([]LayerEntry, len(b.m.Layers))}
@@ -426,14 +426,15 @@ func (h *handler) listLayers(w http.ResponseWriter, r *http.Request) (int, any, 
 		out.MediaType = ocispec.MediaTypeImageManifest
 	}
 	for i, l := range b.m.Layers {
-		out.Layers[i] = layerEntry(i, l)
+		out.Layers[i] = layerEntry(i, l, h.encryption != nil && b.pkg != nil)
 	}
 	return http.StatusOK, out, nil
 }
 
-func layerEntry(i int, d ocispec.Descriptor) LayerEntry {
+// layerEntry is the layer d at index i; an encrypted one has its kind when keys reads it.
+func layerEntry(i int, d ocispec.Descriptor, keys bool) LayerEntry {
 	e := LayerEntry{Index: i, Digest: d.Digest.String(), MediaType: d.MediaType, Size: d.Size, Title: d.Annotations[ocispec.AnnotationTitle]}
-	if k := kindOf(d, nil); k != archive.KindNone && !encrypted(d) {
+	if k := kindOf(d, nil); k != archive.KindNone && (keys || !encrypted(d)) {
 		s := string(k)
 		e.Archive = &s
 	}
@@ -469,8 +470,7 @@ func kindOf(d ocispec.Descriptor, head []byte) archive.Kind {
 var zipExtensions = []string{".zip", ".jar", ".war", ".ear", ".aar", ".whl", ".nupkg", ".snupkg", ".vsix"}
 
 // encrypted reports whether d is an encrypted layer (docs/spec/manifest-profile.md §11): its
-// public options are in its annotations. Browsing reads plaintext only; an encrypted repo's layers
-// come with a later step of #1446.
+// public options are in its annotations. Browsing reads it decrypted (layerKey).
 func encrypted(d ocispec.Descriptor) bool {
 	_, ok := d.Annotations[profile.AnnotationEncPubOpts]
 	return ok
@@ -498,8 +498,8 @@ func (b *browsed) layerOf(r *http.Request) (ocispec.Descriptor, error) {
 }
 
 // getLayer answers GET …/versions/{version}/layers/{digest}: the layer as a file of the version is
-// served (format.ServeBlob, a 307 where blobRedirect allows it), or with ?decompress=true the tar
-// inside a tar+gzip or tar+zstd layer, streamed through Lajstrom.
+// served (format.ServeBlob, a 307 where blobRedirect allows it, decrypted in an encrypted repo), or
+// with ?decompress=true the tar inside a tar+gzip or tar+zstd layer, streamed through Lajstrom.
 func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, error) {
 	b, err := h.browseVersion(w, r)
 	if err != nil {
@@ -509,14 +509,14 @@ func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, er
 	if err != nil {
 		return 0, nil, err
 	}
-	if encrypted(d) {
-		return 0, nil, &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
-			err: format.ErrUnsupported}
+	key, err := h.layerKey(r.Context(), b, d)
+	if err != nil {
+		return 0, nil, err
 	}
 	name := path.Base(d.Annotations[ocispec.AnnotationTitle])
 	if r.URL.Query().Get("decompress") != "true" {
 		opts := format.ServeBlobOptions{ContentType: "application/octet-stream", Redirect: format.BlobRedirect(*b.repo),
-			Filename: safeFilename(name, d.Digest), Fail: func(w http.ResponseWriter, err error) { h.fail(w, r, err) }}
+			Filename: safeFilename(name, d.Digest), Decrypt: key, Fail: func(w http.ResponseWriter, err error) { h.fail(w, r, err) }}
 		if err := format.ServeBlob(w, r, b.prov, b.name, d.Digest, opts); err != nil {
 			h.log.Warn("api: a layer's stream broke", "digest", d.Digest, "error", err)
 		}
@@ -531,12 +531,12 @@ func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, er
 	if k == archive.KindNone || k == archive.KindTar || k == archive.KindZip {
 		return 0, nil, &clientError{msg: fmt.Sprintf("decompress: the layer %s is not a compressed tar", d.Digest), err: index.ErrConflict}
 	}
-	blob, err := b.prov.OpenBlob(r.Context(), b.name, d.Digest, "", false)
+	rc, err := h.openLayer(r.Context(), b, d, key, 0, -1)
 	if err != nil {
-		return 0, nil, fmt.Errorf("api: the layer %s: %w", d.Digest, err)
+		return 0, nil, err
 	}
-	defer func() { _ = blob.Body.Close() }()
-	plain, done, err := archive.Decompress(blob.Body, k)
+	defer func() { _ = rc.Close() }()
+	plain, done, err := archive.Decompress(rc, k)
 	if err != nil {
 		return 0, nil, &clientError{msg: fmt.Sprintf("the layer %s is not %s: %v", d.Digest, k, err), err: index.ErrConflict}
 	}
@@ -615,33 +615,34 @@ func (h *handler) walkLayer(ctx context.Context, b *browsed, d ocispec.Descripto
 	return h.walkLayerKind(ctx, b, d, nil, fn)
 }
 
-// walkLayerKind is walkLayer, telling kind (when not nil) the kind the layer is read as.
+// walkLayerKind is walkLayer, telling kind (when not nil) the kind the layer is read as. An
+// encrypted repo's layer is read decrypted (layerKey); one read to its end is authenticated.
 func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descriptor, kind func(archive.Kind),
 	fn func(archive.Entry, io.Reader) error) error {
-	if encrypted(d) {
-		return &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
-			err: format.ErrUnsupported}
+	key, err := h.layerKey(ctx, b, d)
+	if err != nil {
+		return err
 	}
 	if kindOf(d, nil) == archive.KindZip {
 		if kind != nil {
 			kind(archive.KindZip)
 		}
-		return h.walkZip(ctx, b, d, fn)
+		return h.walkZip(ctx, b, d, key, fn)
 	}
-	blob, err := b.prov.OpenBlob(ctx, b.name, d.Digest, "", false)
+	rc, err := h.openLayer(ctx, b, d, key, 0, -1)
 	if err != nil {
-		return fmt.Errorf("api: the layer %s: %w", d.Digest, err)
+		return err
 	}
-	defer func() { _ = blob.Body.Close() }()
-	br := bufio.NewReaderSize(blob.Body, 64<<10)
+	defer func() { _ = rc.Close() }()
+	br := bufio.NewReaderSize(rc, 64<<10)
 	head, _ := br.Peek(512) // fewer bytes at the end of a short layer
 	k := kindOf(d, head)
 	if k == archive.KindZip { // a zip its first bytes tell: read at offsets, not as this stream
-		_ = blob.Body.Close()
+		_ = rc.Close()
 		if kind != nil {
 			kind(k)
 		}
-		return h.walkZip(ctx, b, d, fn)
+		return h.walkZip(ctx, b, d, key, fn)
 	}
 	if k == archive.KindNone {
 		return &clientError{msg: fmt.Sprintf("the layer %s (%s) is not an archive Lajstrom reads", d.Digest, d.MediaType), err: index.ErrConflict}
@@ -649,7 +650,19 @@ func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descr
 	if kind != nil {
 		kind(k)
 	}
-	err = archive.Walk(ctx, br, k, d.Size, h.browse, fn)
+	stopped := false
+	err = archive.Walk(ctx, br, k, d.Size, h.browse, func(e archive.Entry, r io.Reader) error {
+		err := fn(e, r)
+		stopped = errors.Is(err, archive.ErrStop)
+		return err
+	})
+	if err == nil && key != nil && !stopped {
+		// The archive's end is not the layer's: what is after it is read, so that the layer's
+		// HMAC and digest are checked.
+		if _, err = io.Copy(io.Discard, br); err != nil {
+			return fmt.Errorf("api: the encrypted layer %s: %w", d.Digest, err)
+		}
+	}
 	if errors.Is(err, archive.ErrCorrupt) {
 		return &clientError{msg: fmt.Sprintf("the layer %s is not a readable %s: %v", d.Digest, k, err), err: index.ErrConflict}
 	}
@@ -1098,8 +1111,7 @@ const tocTouch = time.Hour
 // keep it is logged, and the entries are answered all the same.
 func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (entries []archive.Entry, truncated string, err error) {
 	if encrypted(d) {
-		return nil, "", &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
-			err: format.ErrUnsupported}
+		return h.tocInMemory(ctx, b, d)
 	}
 	st := h.repos.Index
 	t, err := st.GetLayerTOC(ctx, d.Digest)
@@ -1117,15 +1129,7 @@ func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (
 	case !errors.Is(err, index.ErrNotFound):
 		return nil, "", err
 	}
-	kind := archive.KindNone
-	err = h.walkLayerKind(ctx, b, d, func(k archive.Kind) { kind = k }, func(e archive.Entry, _ io.Reader) error {
-		entries = append(entries, e)
-		return nil
-	})
-	var le *archive.LimitError
-	if errors.As(err, &le) {
-		truncated, err = le.Limit, nil
-	}
+	entries, kind, truncated, err := h.walkTOC(ctx, b, d)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1137,6 +1141,40 @@ func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (
 		h.log.Warn("api: a layer's table of contents not stored", "digest", d.Digest, "error", err)
 	}
 	return entries, truncated, nil
+}
+
+// tocInMemory is tocOf for a layer of an encrypted repo: its table of contents is kept in the
+// replica's memory (browse.memory), never in layer_tocs, and built again after a restart or when
+// the memory let it go.
+func (h *handler) tocInMemory(ctx context.Context, b *browsed, d ocispec.Descriptor) (entries []archive.Entry, truncated string, err error) {
+	key := tocKey(b.repo.ID, d)
+	if toc, cut, ok := h.tocs.get(key); ok {
+		if entries, err := decodeTOC(toc); err == nil {
+			return entries, cut, nil
+		}
+	}
+	entries, _, truncated, err = h.walkTOC(ctx, b, d)
+	if err != nil {
+		return nil, "", err
+	}
+	if enc, err := encodeTOC(entries); err == nil {
+		h.tocs.put(key, enc, truncated)
+	}
+	return entries, truncated, nil
+}
+
+// walkTOC reads the entries of the layer d of b in one pass: what it read, the kind it read the
+// layer as, and the browse limit the pass reached.
+func (h *handler) walkTOC(ctx context.Context, b *browsed, d ocispec.Descriptor) (entries []archive.Entry, kind archive.Kind, truncated string, err error) {
+	err = h.walkLayerKind(ctx, b, d, func(k archive.Kind) { kind = k }, func(e archive.Entry, _ io.Reader) error {
+		entries = append(entries, e)
+		return nil
+	})
+	var le *archive.LimitError
+	if errors.As(err, &le) {
+		truncated, err = le.Limit, nil
+	}
+	return entries, kind, truncated, err
 }
 
 // getArchive answers GET …/versions/{version}/archive: the version whole as an OCI image layout in
