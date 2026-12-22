@@ -42,11 +42,15 @@ func gzipTar(t *testing.T, entries []tarEntry) []byte {
 	return b.Bytes()
 }
 
-func newImageFixture(t *testing.T) *imageFixture {
+func newImageFixture(t *testing.T, opts ...func(*Options)) *imageFixture {
 	t.Helper()
 	ctx := context.Background()
 	f := &imageFixture{fake: &providertest.Fake{RegistryName: "local"}}
-	f.fixture = newFixture(t, Options{Providers: provider.Map{"local": f.fake}})
+	o := Options{Providers: provider.Map{"local": f.fake}}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	f.fixture = newFixture(t, o)
 	f.repos.Formats = oneOf("raw", "pypi", "oci")
 	f.create(t, "oci", "apps")
 	rr, err := f.fake.Repository(ctx, "oci/apps/web")

@@ -270,8 +270,9 @@ func newServeCmd(a *app) *cobra.Command {
 				Registries: registryReport{cfgs: c.Registries, providers: providers, health: health, replica: rep.row.ID},
 				Providers:  providers, MaxManifestSize: c.Server.MaxManifestSize, Policy: decider,
 				BrowseLimits: archive.Limits{MaxUnpacked: c.Browse.MaxUnpacked, MaxRatio: c.Browse.MaxRatio, MaxEntries: c.Browse.MaxEntries,
-					MaxHeader: c.Browse.MaxHeader}, BrowsePasses: c.Browse.Passes, BrowseMemory: c.Browse.Memory, Encryption: asEncryption(encryption),
-				Rules: newRules(c, st, a.log), Verdicter: pipe, PolicyKey: apiPolicyKey(pkey), Locate: locateIn(lookupIn(plugins)),
+					MaxHeader: c.Browse.MaxHeader}, BrowsePasses: c.Browse.Passes, BrowseMemory: c.Browse.Memory, BrowseSyncSize: c.Browse.SyncSize,
+				Encryption: asEncryption(encryption),
+				Rules:      newRules(c, st, a.log), Verdicter: pipe, PolicyKey: apiPolicyKey(pkey), Locate: locateIn(lookupIn(plugins)),
 				CIPolicies: ciPolicies, RequireReason: c.Auth.RequireReason, SecondAdmin: c.Auth.Approval == config.ApprovalSecondAdmin,
 				Access: accessConfigOf(c)})
 			startDenylist(ctx, c, st, providers, pkey, locateIn(lookupIn(plugins)), &runs.wg, a.log)
