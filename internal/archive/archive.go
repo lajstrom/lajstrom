@@ -27,6 +27,8 @@ const (
 	KindTar     Kind = "tar"
 	KindTarGzip Kind = "tar+gzip"
 	KindTarZstd Kind = "tar+zstd"
+	// KindZip is read from its central directory, at offsets (WalkZip), not as a stream.
+	KindZip Kind = "zip"
 )
 
 // KindOf says how a layer of mediaType is read, from its media type, else from its first bytes:
@@ -93,7 +95,8 @@ type Entry struct {
 	UID, GID   int
 	LinkTarget string
 	Whiteout   Whiteout
-	// Offset is where the entry's data starts in the uncompressed stream.
+	// Offset is where the entry's data starts in the uncompressed stream; in a zip, which is not
+	// compressed as a whole, where its local header is in the layer.
 	Offset int64
 }
 
@@ -208,7 +211,7 @@ func Walk(ctx context.Context, r io.Reader, kind Kind, size int64, lim Limits, f
 }
 
 // Decompress gives the uncompressed stream of a layer of kind, and what closes it: the layer as it
-// is for KindTar, ErrUnsupported for KindNone.
+// is for KindTar, ErrUnsupported for KindNone and for KindZip, which is no stream (WalkZip).
 func Decompress(r io.Reader, kind Kind) (io.Reader, func(), error) {
 	switch kind {
 	case KindTar:
@@ -225,7 +228,7 @@ func Decompress(r io.Reader, kind Kind) (io.Reader, func(), error) {
 			return nil, nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
 		}
 		return z, z.Close, nil
-	case KindNone:
+	case KindNone, KindZip:
 	}
 	return nil, nil, ErrUnsupported
 }
