@@ -8,10 +8,20 @@ import (
 	"github.com/lajstrom/lajstrom/internal/format"
 )
 
-// CIPolicyList is the answer of GET /api/v1/ci/policies: the CI trust policies of the
-// configuration, in its order, then those of the API, by id (docs/spec/rbac.md §11).
+// CIPolicyList is the answer of GET /api/v1/ci/policies: the issuers of auth.ci.issuers, and the
+// CI trust policies of the configuration, in its order, then those of the API, by id
+// (docs/spec/rbac.md §11).
 type CIPolicyList struct {
+	Issuers  []CIIssuer  `json:"issuers"`
 	Policies []ci.Policy `json:"policies"`
+}
+
+// CIIssuer is an issuer of auth.ci.issuers as a policy names it: its name, which a policy's
+// issuer is, and its platform, whose claims a policy may name. Its URL, audience and CA file are
+// the configuration's own and stay out.
+type CIIssuer struct {
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
 }
 
 // ciPolicies returns the service of the CI trust policies after the admin role: the role first,
@@ -36,7 +46,11 @@ func (h *handler) listCIPolicies(_ http.ResponseWriter, r *http.Request) (int, a
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, CIPolicyList{Policies: list}, nil
+	issuers := make([]CIIssuer, 0, len(s.Config.Issuers))
+	for _, is := range s.Config.Issuers {
+		issuers = append(issuers, CIIssuer{Name: is.Name, Platform: is.Platform})
+	}
+	return http.StatusOK, CIPolicyList{Issuers: issuers, Policies: list}, nil
 }
 
 // getCIPolicy answers the CI trust policy of the path, one of the API with its ETag.

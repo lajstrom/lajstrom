@@ -10,13 +10,15 @@ import (
 // The headers of the CORS answers to an origin of server.corsOrigins (docs/spec/http-routing.md
 // §4, #949). A web UI sends the DPoP proof of its sign-in (RFC 9449) on every request, reads why
 // a proof was refused in WWW-Authenticate (RFC 9449 §7.1), and sets the iat of its proofs by the
-// server's clock in Date when its own is off. There is never Access-Control-Allow-Credentials: a
+// server's clock in Date when its own is off. It reads a resource's ETag and sends it back in
+// If-Match, so that a change is made on the revision it showed (docs/api.md, Revisions), and an
+// approval, which requires it, can be made at all. There is never Access-Control-Allow-Credentials: a
 // web UI sends its token with credentials "omit", and no page of another origin reads an answer
 // that cached Basic credentials made.
 const (
 	corsAllowMethods  = "GET, HEAD, POST, PUT, PATCH, DELETE"
-	corsAllowHeaders  = "Authorization, Content-Type, DPoP"
-	corsExposeHeaders = "Date, Retry-After, WWW-Authenticate, " + requestIDHeader
+	corsAllowHeaders  = "Authorization, Content-Type, DPoP, If-Match"
+	corsExposeHeaders = "Date, ETag, Retry-After, WWW-Authenticate, " + requestIDHeader
 	// corsMaxAge is how long a browser keeps a preflight, in seconds: WebKit keeps none longer.
 	corsMaxAge = "600"
 )

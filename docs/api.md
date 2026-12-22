@@ -1376,6 +1376,7 @@ and its name, is in [auth.md](auth.md#the-uid-and-the-name), and what a service 
 | `owner` | a service account's owner: `user:<uid>` of a person, or `group:<name>`; left out for every other kind |
 | `ownerName` | the name of a user owner; left out for a group |
 | `ownerDisabled` | `true` while a user owner is disabled; the service account keeps working unless `auth.serviceAccounts.onOwnerDisabled` is `disable` ([Change](#change-patch-apiv1usersuser)). Left out when `false` |
+| `groups` | the user's groups that count now, from its identity's latest OIDC login ([rbac.md](spec/rbac.md) §8), as `whoami` answers the caller its own: through which groups a group's bindings reach the user. Left out when none counts; they move no revision |
 
 A password is never answered.
 
@@ -1728,7 +1729,10 @@ to is within `auth.ci.apiWriteRepos` (`403` naming the grant); and with
 
 ### List: `GET /api/v1/ci/policies`
 
-`{"policies": […]}`: those of the configuration in its order, then those of the API by id.
+`{"issuers": […], "policies": […]}`: the issuers of `auth.ci.issuers` in its order, each
+`{"name", "platform"}` (`github`, `gitlab`), what a policy's `issuer` may be and whose claims it
+may name, without their URLs, audiences and CA files; the policies of the configuration in its
+order, then those of the API by id.
 
 ### Create: `POST /api/v1/ci/policies`
 
@@ -2398,10 +2402,11 @@ of `server.corsOrigins`, object storage behind a CDN for one
   `Access-Control-*` header, so a page of another origin can neither read an answer nor send a
   request with a bearer. An origin it lists ([configuration.md](configuration.md#server)) gets,
   on `/api/` and `/-/version`, `Access-Control-Allow-Origin` with itself on every answer, with
-  `Access-Control-Expose-Headers: Date, Retry-After, WWW-Authenticate, X-Request-Id` (`Date`
-  for a UI whose clock is off to sign its proofs by the server's), and a preflight answered
-  `204` for `Authorization`, `Content-Type` and `DPoP`, the proof of a sign-in (#1170), cached
-  10 minutes. There is never `Access-Control-Allow-Credentials`: the UI sends its bearer
+  `Access-Control-Expose-Headers: Date, ETag, Retry-After, WWW-Authenticate, X-Request-Id`
+  (`Date` for a UI whose clock is off to sign its proofs by the server's, `ETag` for the
+  revision it shows), and a preflight answered `204` for `Authorization`, `Content-Type`,
+  `DPoP`, the proof of a sign-in (#1170), and `If-Match`, the revision a change is made on
+  ([Revisions](#revisions)), cached 10 minutes. There is never `Access-Control-Allow-Credentials`: the UI sends its bearer
   with `credentials: "omit"`. The links to files and the login are navigations and need no CORS.
 
 ```sh
@@ -2411,7 +2416,7 @@ curl -si -X OPTIONS -H 'Origin: https://ui.example.com' -H 'Access-Control-Reque
 
 ```http
 HTTP/1.1 204 No Content
-Access-Control-Allow-Headers: Authorization, Content-Type, DPoP
+Access-Control-Allow-Headers: Authorization, Content-Type, DPoP, If-Match
 Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE
 Access-Control-Allow-Origin: https://ui.example.com
 Access-Control-Max-Age: 600
