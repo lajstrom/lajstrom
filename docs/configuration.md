@@ -637,7 +637,7 @@ A pass reads a layer once, as a stream, and nothing is unpacked to disk; these b
 | `browse.passes` | integer | `2` | none | How many passes a replica runs at once; one principal runs one. Another is `429` with `Retry-After`. `0` means the default. |
 | `browse.syncSize` | bytes | `1073741824` (1 GiB) | none | A layer larger than this, without a table of contents yet, is indexed in the background: the request is `202` with `Retry-After`, and the next one finds the table. `0` means the default. |
 | `browse.memory` | bytes | `268435456` (256 MiB) | none | The replica's memory for the random-access checkpoints of `tar+gzip` layers and for the tables of contents of encrypted repos, least recently used first out. `0` means the default. |
-| `browse.tocTTL` | duration (`720h`) | `720h` (30 days) | none | How long a table of contents in `layer_tocs` is kept unused before the reconcile loop deletes it; the next `GET` builds it again. `0s` means the default. |
+| `browse.tocTTL` | duration (`720h`) | `720h` (30 days) | none | How long a table of contents in `layer_tocs` is kept unused before the hourly job of each replica deletes it; the next `GET` builds it again. `0s` means the default. |
 
 ### policy
 

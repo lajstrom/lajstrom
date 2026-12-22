@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -590,6 +592,12 @@ func layerFile(e archive.Entry) LayerFile {
 // h.browse), calling fn with each entry. A layer Lajstrom does not read as an archive, or that is
 // not one of its kind, is 409; an encrypted one 501.
 func (h *handler) walkLayer(ctx context.Context, b *browsed, d ocispec.Descriptor, fn func(archive.Entry, io.Reader) error) error {
+	return h.walkLayerKind(ctx, b, d, nil, fn)
+}
+
+// walkLayerKind is walkLayer, telling kind (when not nil) the kind the layer is read as.
+func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descriptor, kind func(archive.Kind),
+	fn func(archive.Entry, io.Reader) error) error {
 	if encrypted(d) {
 		return &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
 			err: format.ErrUnsupported}
@@ -604,6 +612,9 @@ func (h *handler) walkLayer(ctx context.Context, b *browsed, d ocispec.Descripto
 	k := kindOf(d, head)
 	if k == archive.KindNone {
 		return &clientError{msg: fmt.Sprintf("the layer %s (%s) is not an archive Lajstrom reads", d.Digest, d.MediaType), err: index.ErrConflict}
+	}
+	if kind != nil {
+		kind(k)
 	}
 	err = archive.Walk(ctx, br, k, d.Size, h.browse, fn)
 	if errors.Is(err, archive.ErrCorrupt) {
@@ -638,24 +649,17 @@ func (h *handler) listEntries(w http.ResponseWriter, r *http.Request) (int, any,
 			return 0, nil, invalid("cursor: %q is not the next of a page of this list", r.URL.Query().Get("cursor"))
 		}
 	}
-	out := EntryList{Entries: []LayerFile{}}
-	err = h.walkLayer(r.Context(), b, d, func(e archive.Entry, _ io.Reader) error {
-		switch {
-		case e.Index < start:
-			return nil
-		case len(out.Entries) == limit:
-			out.Next = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(e.Index)))
-			return archive.ErrStop
-		}
-		out.Entries = append(out.Entries, layerFile(e))
-		return nil
-	})
-	var le *archive.LimitError
-	if errors.As(err, &le) {
-		out.Truncated, out.Next, err = le.Limit, "", nil
-	}
+	entries, truncated, err := h.tocOf(r.Context(), b, d)
 	if err != nil {
 		return 0, nil, err
+	}
+	out := EntryList{Entries: []LayerFile{}, Truncated: truncated}
+	for _, e := range entries[min(start, len(entries)):] {
+		if len(out.Entries) == limit {
+			out.Next = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(e.Index)))
+			break
+		}
+		out.Entries = append(out.Entries, layerFile(e))
 	}
 	return http.StatusOK, out, nil
 }
@@ -718,18 +722,18 @@ func (h *handler) getLayerFile(w http.ResponseWriter, r *http.Request) (int, any
 // findEntry is the entry a file request names: by path the last of that path, by index that one;
 // 404 when the layer has none.
 func (h *handler) findEntry(r *http.Request, b *browsed, d ocispec.Descriptor, byPath bool, paths []string, want int) (*archive.Entry, error) {
-	var found *archive.Entry
-	err := h.walkLayer(r.Context(), b, d, func(e archive.Entry, _ io.Reader) error {
-		if (!byPath && e.Index == want) || (byPath && e.Path == paths[0]) {
-			found = &e
-			if !byPath {
-				return archive.ErrStop
-			}
-		}
-		return nil
-	})
+	entries, truncated, err := h.tocOf(r.Context(), b, d)
 	if err != nil {
 		return nil, err
+	}
+	var found *archive.Entry
+	for i := range entries {
+		if (!byPath && entries[i].Index == want) || (byPath && entries[i].Path == paths[0]) {
+			found = &entries[i]
+		}
+	}
+	if found == nil && truncated != "" {
+		return nil, &archive.LimitError{Limit: truncated}
 	}
 	if found == nil {
 		what := "the entry " + strconv.Itoa(want)
@@ -744,19 +748,16 @@ func (h *handler) findEntry(r *http.Request, b *browsed, d ocispec.Descriptor, b
 // hardlinkTarget is the file a hardlink of the layer names: the last file of that path before it;
 // 409 when there is none.
 func (h *handler) hardlinkTarget(r *http.Request, b *browsed, d ocispec.Descriptor, link archive.Entry) (archive.Entry, error) {
-	var to *archive.Entry
-	name := archive.NameOf(link.LinkTarget)
-	err := h.walkLayer(r.Context(), b, d, func(e archive.Entry, _ io.Reader) error {
-		if e.Index >= link.Index {
-			return archive.ErrStop
-		}
-		if e.Type == archive.TypeFile && archive.NameOf(e.Path) == name {
-			to = &e
-		}
-		return nil
-	})
+	entries, _, err := h.tocOf(r.Context(), b, d)
 	if err != nil {
 		return archive.Entry{}, err
+	}
+	var to *archive.Entry
+	name := archive.NameOf(link.LinkTarget)
+	for i := range entries[:min(link.Index, len(entries))] {
+		if e := &entries[i]; e.Type == archive.TypeFile && archive.NameOf(e.Path) == name {
+			to = e
+		}
 	}
 	if to == nil {
 		return archive.Entry{}, &clientError{msg: fmt.Sprintf("the entry %d of the layer %s is a hardlink to %q, which no file before it is",
@@ -845,18 +846,13 @@ type HiddenEntry struct {
 func (h *handler) merged(ctx context.Context, b *browsed) (tree []archive.Merged, hidden []archive.Hidden, truncated string, err error) {
 	layers := make([][]archive.Entry, len(b.m.Layers))
 	for i, d := range b.m.Layers {
-		err := h.walkLayer(ctx, b, d, func(e archive.Entry, _ io.Reader) error {
-			layers[i] = append(layers[i], e)
-			return nil
-		})
-		var le *archive.LimitError
-		switch {
-		case errors.As(err, &le):
-			if truncated == "" {
-				truncated = le.Limit
-			}
-		case err != nil:
+		entries, cut, err := h.tocOf(ctx, b, d)
+		if err != nil {
 			return nil, nil, "", err
+		}
+		layers[i] = entries
+		if truncated == "" {
+			truncated = cut
 		}
 	}
 	tree, hidden = archive.Merge(layers)
@@ -1010,4 +1006,96 @@ func (h *handler) getTreeFile(w http.ResponseWriter, r *http.Request) (int, any,
 		return h.browseFailed(w, r, d, err)
 	}
 	return 0, nil, nil
+}
+
+// encodeTOC writes the table of contents of a layer for layer_tocs: one JSON line per entry
+// (archive.Entry, its offsets included), zstd-compressed.
+func encodeTOC(entries []archive.Entry) ([]byte, error) {
+	var b bytes.Buffer
+	z, err := zstd.NewWriter(&b, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	enc := json.NewEncoder(z)
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			_ = z.Close()
+			return nil, err
+		}
+	}
+	if err := z.Close(); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+// decodeTOC reads a table of contents encodeTOC wrote.
+func decodeTOC(b []byte) ([]archive.Entry, error) {
+	z, err := zstd.NewReader(bytes.NewReader(b), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	var out []archive.Entry
+	dec := json.NewDecoder(z)
+	for {
+		var e archive.Entry
+		if err := dec.Decode(&e); errors.Is(err, io.EOF) {
+			return out, nil
+		} else if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+}
+
+// tocTouch is how stale used_at may grow before a read of a table of contents moves it: a write
+// per layer per hour at most, not per request.
+const tocTouch = time.Hour
+
+// tocOf is the table of contents of the layer d of b: its row of layer_tocs, else built with one
+// pass over the layer and stored (index-schema.md, layer_tocs). truncated is the browse limit the
+// pass that built it reached. A row that does not decode is built again; a store that fails to
+// keep it is logged, and the entries are answered all the same.
+func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (entries []archive.Entry, truncated string, err error) {
+	if encrypted(d) {
+		return nil, "", &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
+			err: format.ErrUnsupported}
+	}
+	st := h.repos.Index
+	t, err := st.GetLayerTOC(ctx, d.Digest)
+	switch {
+	case err == nil:
+		if entries, err := decodeTOC(t.TOC); err == nil {
+			if now := time.Now(); now.Sub(t.UsedAt) > tocTouch {
+				if err := st.TouchLayerTOC(ctx, d.Digest, now); err != nil {
+					h.log.Warn("api: a layer's table of contents not touched", "digest", d.Digest, "error", err)
+				}
+			}
+			return entries, t.Truncated, nil
+		}
+		h.log.Warn("api: a layer's table of contents does not decode; building it again", "digest", d.Digest)
+	case !errors.Is(err, index.ErrNotFound):
+		return nil, "", err
+	}
+	kind := archive.KindNone
+	err = h.walkLayerKind(ctx, b, d, func(k archive.Kind) { kind = k }, func(e archive.Entry, _ io.Reader) error {
+		entries = append(entries, e)
+		return nil
+	})
+	var le *archive.LimitError
+	if errors.As(err, &le) {
+		truncated, err = le.Limit, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	enc, err := encodeTOC(entries)
+	if err == nil {
+		err = st.PutLayerTOC(ctx, &index.LayerTOC{Digest: d.Digest, Kind: string(kind), Entries: len(entries), Truncated: truncated, TOC: enc})
+	}
+	if err != nil {
+		h.log.Warn("api: a layer's table of contents not stored", "digest", d.Digest, "error", err)
+	}
+	return entries, truncated, nil
 }
