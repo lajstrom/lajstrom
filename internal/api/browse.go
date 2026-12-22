@@ -894,11 +894,20 @@ type HiddenEntry struct {
 
 // merged reads every layer of b once, in order, and merges them (archive.Merge). A layer Lajstrom
 // does not read as an archive is 409; one whose pass reaches a browse limit is merged as far as
-// it was read, and truncated names the first such limit.
+// it was read, and truncated names the first such limit. Layers indexed in the background start
+// together, and the view is 202 until the last is done.
 func (h *handler) merged(ctx context.Context, b *browsed) (tree []archive.Merged, hidden []archive.Hidden, truncated string, err error) {
 	layers := make([][]archive.Entry, len(b.m.Layers))
+	var building *buildingError
 	for i, d := range b.m.Layers {
 		entries, cut, err := h.tocOf(ctx, b, d)
+		var be *buildingError
+		if errors.As(err, &be) {
+			if building == nil || be.retryAfter > building.retryAfter {
+				building = be
+			}
+			continue
+		}
 		if err != nil {
 			return nil, nil, "", err
 		}
@@ -906,6 +915,9 @@ func (h *handler) merged(ctx context.Context, b *browsed) (tree []archive.Merged
 		if truncated == "" {
 			truncated = cut
 		}
+	}
+	if building != nil {
+		return nil, nil, "", building
 	}
 	tree, hidden = archive.Merge(layers)
 	return tree, hidden, truncated, nil
@@ -1129,6 +1141,19 @@ func (h *handler) tocOf(ctx context.Context, b *browsed, d ocispec.Descriptor) (
 	case !errors.Is(err, index.ErrNotFound):
 		return nil, "", err
 	}
+	if d.Size > h.syncSize {
+		return nil, "", h.builds.start(d.Digest.String(), d.Size, func(ctx context.Context) error {
+			_, _, err := h.buildTOC(ctx, b, d)
+			return err
+		})
+	}
+	return h.buildTOC(ctx, b, d)
+}
+
+// buildTOC reads the table of contents of the layer d of b in one pass and stores it in
+// layer_tocs; a store that fails is logged, and the entries are answered all the same.
+func (h *handler) buildTOC(ctx context.Context, b *browsed, d ocispec.Descriptor) (entries []archive.Entry, truncated string, err error) {
+	st := h.repos.Index
 	entries, kind, truncated, err := h.walkTOC(ctx, b, d)
 	if err != nil {
 		return nil, "", err
@@ -1153,14 +1178,23 @@ func (h *handler) tocInMemory(ctx context.Context, b *browsed, d ocispec.Descrip
 			return entries, cut, nil
 		}
 	}
-	entries, _, truncated, err = h.walkTOC(ctx, b, d)
-	if err != nil {
-		return nil, "", err
+	build := func(ctx context.Context) ([]archive.Entry, string, error) {
+		entries, _, truncated, err := h.walkTOC(ctx, b, d)
+		if err != nil {
+			return nil, "", err
+		}
+		if enc, err := encodeTOC(entries); err == nil {
+			h.tocs.put(key, enc, truncated)
+		}
+		return entries, truncated, nil
 	}
-	if enc, err := encodeTOC(entries); err == nil {
-		h.tocs.put(key, enc, truncated)
+	if d.Size > h.syncSize {
+		return nil, "", h.builds.start("memory/"+key, d.Size, func(ctx context.Context) error {
+			_, _, err := build(ctx)
+			return err
+		})
 	}
-	return entries, truncated, nil
+	return build(ctx)
 }
 
 // walkTOC reads the entries of the layer d of b in one pass: what it read, the kind it read the

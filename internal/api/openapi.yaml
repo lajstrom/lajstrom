@@ -740,6 +740,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/EntryList"}
+        "202": {$ref: "#/components/responses/Building"}
         "400": {$ref: "#/components/responses/Invalid"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -811,6 +812,7 @@ paths:
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+        "202": {$ref: "#/components/responses/Building"}
         "400": {$ref: "#/components/responses/Invalid"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -871,6 +873,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/TreeList"}
+        "202": {$ref: "#/components/responses/Building"}
         "400": {$ref: "#/components/responses/Invalid"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -929,6 +932,7 @@ paths:
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+        "202": {$ref: "#/components/responses/Building"}
         "400": {$ref: "#/components/responses/Invalid"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -980,6 +984,7 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/HiddenList"}
+        "202": {$ref: "#/components/responses/Building"}
         "400": {$ref: "#/components/responses/Invalid"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -2872,6 +2877,21 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
+    Building:
+      description: >-
+        A layer over browse.syncSize has no table of contents yet: a pass over it runs in the
+        background (#1446). Ask again after Retry-After.
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema: {type: integer}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [state]
+            properties:
+              state: {type: string, enum: [building]}
     Unavailable:
       description: Not enabled in this server; code UNAVAILABLE.
       content:
