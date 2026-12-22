@@ -428,6 +428,9 @@ func (p *Pipeline) push(ctx context.Context, pub *publish) (existed bool, err er
 			pub.ev = pub.event(p.now())
 			withOrigin(ctx, &pub.ev, pub.auditDetails())
 			return p.intend(ctx, &pub.ev)
+		}, func(ctx context.Context, fn func(context.Context) error) error {
+			key, _ := claimKey(ctx, pub)
+			return p.index.WithReferrersLock(ctx, pub.name, tagLock(key), fn)
 		})
 	}
 	if err != nil {
@@ -502,7 +505,16 @@ func (p *Pipeline) caseConflict(ctx context.Context, pub *publish, conflict *ind
 // first write to the registry, and before the manifest. A held manifest (checkTag) is not
 // pushed, and the streamed file is left to cancelStreamed: the manifest is another publish's,
 // whose blobs that publish stored; confirm indexes it, or finds it indexed.
-func (pub *publish) pushManifest(ctx context.Context, visibility time.Duration, intend func(context.Context) error) error {
+//
+// Each PUT goes under the lock of the tag (locked), which resolves the tag again first: the
+// claim is no lock, since a claim older than ingest.claimTTL is taken over and a release deletes
+// a claim that another publish shares or took over, while this one may still be on its way to
+// its PUT (a long commit of a streamed file, a retry of MANIFEST_BLOB_UNKNOWN, a stalled
+// process). Another manifest under the tag by then is the conflict, and nothing is pushed: no
+// publish moves a tag that another publish pushed (INV-6, INV-7). The lock is taken for each
+// attempt, as PutReferrer's is, so that no connection of the pool is held through the backoff.
+func (pub *publish) pushManifest(ctx context.Context, visibility time.Duration, intend func(context.Context) error,
+	locked func(context.Context, func(context.Context) error) error) error {
 	if err := intend(ctx); err != nil {
 		return err
 	}
@@ -513,11 +525,23 @@ func (pub *publish) pushManifest(ctx context.Context, visibility time.Duration, 
 		return err
 	}
 	desc := ocispec.Descriptor{MediaType: pub.manifest.MediaType, Digest: pub.digest, Size: int64(len(pub.raw))}
-	pub.sent = true
 	err := retryBlobsLag(ctx, pub.prov, visibility, func(ctx context.Context) error {
-		return pub.rr.PushReference(ctx, desc, bytes.NewReader(pub.raw), pub.tag)
+		return locked(ctx, func(ctx context.Context) error {
+			existing, err := pub.rr.Resolve(ctx, pub.tag)
+			switch {
+			case err == nil && existing.Digest != pub.digest:
+				return &index.TagConflictError{Tag: pub.tag, Existing: existing.Digest}
+			case err != nil && !errors.Is(err, provider.ErrNotFound):
+				return fmt.Errorf("ingest: resolve %s:%s before the push: %w", pub.name, pub.tag, err)
+			}
+			pub.sent = true
+			return pub.rr.PushReference(ctx, desc, bytes.NewReader(pub.raw), pub.tag)
+		})
 	})
+	var conflict *index.TagConflictError
 	switch {
+	case errors.As(err, &conflict):
+		return fmt.Errorf("ingest: push %s:%s: another publish pushed the tag since it was checked: %w", pub.name, pub.tag, err)
 	case err == nil:
 		return nil
 	case errors.Is(err, provider.ErrConflict):
@@ -534,6 +558,11 @@ func (pub *publish) pushManifest(ctx context.Context, visibility time.Duration, 
 	}
 	return fmt.Errorf("ingest: push %s:%s: %w", pub.name, pub.tag, err)
 }
+
+// tagLock is the subject of the lock of the tag key (claimKey) in its OCI repository
+// (Store.WithReferrersLock): the digest of lajstrom.tag-lock:<key>, which is no manifest's, so
+// that it never meets the tag lock of a manifest or the referrers lock of a subject.
+func tagLock(key string) digest.Digest { return digest.FromString("lajstrom.tag-lock:" + key) }
 
 // release deletes the claim of a publish that does not go on, also when ctx is done: a claim
 // left behind holds the tag until it is stale. A claim that is gone already is fine. The claim

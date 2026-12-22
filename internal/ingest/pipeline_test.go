@@ -307,10 +307,11 @@ func (w confirmDownWriter) UpsertPackage(ctx context.Context, p *index.Package) 
 }
 
 // gate holds the first caller of pass until a second one arrives, or for at most d; it lets
-// two publishes that both got past the claim meet before either pushes.
+// two publishes that both got past the claim meet before either pushes. A publish resolves its
+// tag again under the tag's lock before its PUT: the callers after the second pass.
 type gate struct {
-	once  sync.Once
-	other chan struct{}
+	once, opened sync.Once
+	other        chan struct{}
 }
 
 func newGate() *gate { return &gate{other: make(chan struct{})} }
@@ -319,7 +320,7 @@ func (g *gate) pass(d time.Duration) {
 	first := false
 	g.once.Do(func() { first = true })
 	if !first {
-		close(g.other) // two callers per gate
+		g.opened.Do(func() { close(g.other) })
 		return
 	}
 	select {

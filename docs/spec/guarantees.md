@@ -340,9 +340,12 @@ longer than `reconcile.graceAge` is outside them
 - **Mechanism.** `ingest.Pipeline.claimTag`: in one transaction, the claim on the package path
   (`claimPath`), then on the tag (`index.Writer.ClaimTag`, unique `(repo_id, package, tag)` in
   `tag_claims`), then the version of the tag is read; `UpsertVersion` resolves a race with
-  `INSERT … ON CONFLICT DO NOTHING` and a second read.
+  `INSERT … ON CONFLICT DO NOTHING` and a second read. A claim lost on the way to the push (taken
+  over when stale, or released by a publish that shared it) is caught under the lock of the tag
+  (INV-7).
 - **Tests.** `TestIngestConcurrent`, `TestIngestConflict`, `TestIngestStaleClaim`,
-  `TestUploadRepeatRace`, `TestIngestSpellingRace`, the store conformance cases `TagClaims`,
+  `TestUploadRepeatRace`, `TestIngestSpellingRace`, `TestPushClaimTakenOverWhileCommitting`,
+  `TestPushSharedClaimReleased`, `TestPushSharedStaleClaim`, the store conformance cases `TagClaims`,
   `TagClaimRace`, `TagClaimsLifecycle`, `VersionTagRace`; `ha.sh` H-02 (one 100 MiB file through
   both replicas: one version) and H-03 (twenty rounds of one tag through both: one `201`, one
   `409 TAG_INVALID` naming the winner, whose digest the backend and the index hold).
@@ -370,11 +373,16 @@ longer than `reconcile.graceAge` is outside them
   lower-cased, so two such publishes at once are one claim, and the second version is a `409`
   that names the first ([#426](https://github.com/lajstrom/lajstrom/issues/426)); a registry
   that folds case unknown to Lajstrom can lose the first of two such publishes at once. Database:
-  as INV-6.
+  as INV-6, and the lock of the tag excludes across replicas: no timeout ends its transaction
+  (index-schema.md, Coordination).
 - **Mechanism.** The index and the claims (INV-6) decide; then `ingest.Pipeline.checkTag` resolves
   the tag in the backend before the push and refuses another digest there, which catches a tag
   the index lacks (a write past Lajstrom, an index not yet rebuilt, a confirm that failed after
-  the push); a frontend upload of the same files as the manifest there takes that manifest over
+  the push); `publish.pushManifest` resolves it again under the lock of the tag for each attempt
+  of the push and pushes nothing when another manifest is there, so that a publish whose claim
+  went stale or was released while it was on its way (the close of a streamed file, a retry, a
+  stall) is a `409` instead of a push after the winner's (index-schema.md, Coordination); a
+  frontend upload of the same files as the manifest there takes that manifest over
   instead and pushes its digest again, so the tag keeps it (INV-8); a backend with immutable
   tags refuses the push on its own. On a lagging registry
   that read cannot miss Lajstrom's own pushes: a confirm runs only after the visibility barrier
@@ -387,6 +395,7 @@ longer than `reconcile.graceAge` is outside them
   serve was never pushed, and is taken over. Reindex reports drift (`reindex.scan.drift`) and
   keeps the index's digest.
 - **Tests.** `TestIngestConflict`, `TestIngestTagInBackend`, `TestIngestIndexFailsAfterPush`,
+  `TestPushClaimTakenOverWhileCommitting`, `TestPushSharedClaimReleased`, `TestPushSharedStaleClaim`,
   `TestIngestFoldsCase`, `TestIngestFoldsCaseClaim`, `TestUploadRetryUnconfirmed`, `TestManifestHook`, `TestDrift`, `TestJournalAdopts`, the store
   conformance case `Journal`;
   `TestVisibilityTimeout`, `TestVisibilityRetryRebuilt`, `TestJournalVisibility`,
@@ -396,7 +405,9 @@ longer than `reconcile.graceAge` is outside them
   `oras.sh` (another manifest under the tag: `409`), the conflicts of `raw.sh`, `pypi.sh`,
   `apt.sh`, `maven.sh` (acceptance.md E-01).
 - **When violated.** Reindex lists the tag as drift (`reindex --report`, `GET …/reindex`) with
-  both digests; nothing repairs it, by design: whoever re-pointed it decides.
+  both digests; nothing repairs it, by design: whoever re-pointed it decides. A lock of the tag
+  whose transaction the database ended during the push can let a second publish push under the
+  tag; the first then fails with `503`.
 - **Status.** `holds`. A lag longer than `ingest.claimTTL` (10 min) would let a stale claim's tag
   be pushed again; none is reported for a registry's own region
   ([registries/README.md](../registries/README.md#consistency)).
@@ -440,10 +451,12 @@ longer than `reconcile.graceAge` is outside them
   registry for its garbage collector.
 - **Assumes.** Any.
 - **Mechanism.** One manifest per (package, version, variant) (ADR 0005); validation, the profile
-  and the claims run before the manifest push (`ingest.Pipeline.validate`, `claimTag`);
+  and the claims run before the manifest push (`ingest.Pipeline.validate`, `claimTag`), and the
+  tag is resolved again under its lock right before it (INV-7);
   `ingest.Pipeline.Commit` publishes a session's files at once, and an expired session publishes
   nothing.
 - **Tests.** `TestIngestInvalid`, `TestIngestSpelling`, `TestManifestLayersBound`,
+  `TestPushSharedClaimReleased`,
   `TestSessionCommit`, `TestSessionCommitOnce`, `TestSessionExpiry`, `TestDeployInterrupted`,
   `TestDeployExpiry`; `maven.sh` (M-01: one manifest with four file layers).
 - **When violated.** Not observed.
