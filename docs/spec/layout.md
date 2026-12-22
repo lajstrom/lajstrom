@@ -29,6 +29,8 @@ internal/format/terraform/    terraform plugin: module registry protocol (discov
 internal/format/formattest/   test doubles: Fake plugin, partial index.Store; imported only by tests
 internal/oci/profile/         media types, annotations, Escape/EscapeComponent, manifest build+validate, the change of an
                               encrypted manifest and its undoing (pure)
+internal/archive/             the entries of an archive layer, read as a stream within limits (ADR 0039): tar, tar+gzip,
+                              tar+zstd, zip; whiteouts, the merged view of an image's layers (pure)
 internal/blobcrypt/           the blob cipher of encrypted repos (ADR 0009): AES_256_CTR_HMAC_SHA256 streaming and resumable,
                               the private and public options, their JWE wrapping with go-jose (pure)
 internal/ingest/              pipeline (validate → parse → push → index), publication sessions
