@@ -1338,11 +1338,13 @@ longer than `reconcile.graceAge` is outside them
 
 - **Statement.** A delete with conditions removes a manifest only while, under the locks the
   delete holds, the version still has the digests the client read, was published no later than
-  the client's cut-off, and no pointer names it unless the delete is forced; when a condition
-  fails nothing is deleted, no audit row is written (the refusal comes before the pending row,
-  as a refused delete by tag does), and the answer says which (`412`, or `409` naming the
-  pointers). A variant published while the delete runs is not among the digests the client
-  sent and stays.
+  the client's cut-off, is not kept by the batch's rank rules among the versions its package has
+  then (`keepLast`, `keepBuilds`, `keepNewest`), and no pointer names it unless the delete is
+  forced; when a condition fails nothing is deleted, no audit row is written (the refusal comes
+  before the pending row, as a refused delete by tag does), and the answer says which (`412`,
+  the batch's `kept`, or `409` naming the pointers). A variant published while the delete runs
+  is not among the digests the client sent and stays. So a retention run deletes fewer versions
+  when it races a publish, a pointer's move or another delete, never more.
 - **Scope.** `DELETE /api/v1/…/versions/<version>` with `If-Match` or `If-Unmodified-Since`, and
   every item of `POST /api/v1/…/versions:delete` (http-routing.md §4); the pointers are npm's
   dist-tags. Not `DELETE` on `/v2`, the raw frontend or npm's unpublish, which take no
@@ -1356,11 +1358,15 @@ longer than `reconcile.graceAge` is outside them
   replica, INV-26).
 - **Mechanism.** `ingest.Pipeline.Delete` with `format.Deletion.Condition`: `deletion.locked`
   takes the package's journal lock, then the tag lock (index-schema.md, Coordination: one order),
-  `deletion.check` reads the version again by its digest, its `created_at` and the package's
-  `journal_state` under them, and `deletion.record` deletes the rows by digest before the locks
-  are released; a dist-tag move checks under the journal lock that its version exists
-  (`journal.checkVersions`). The API checks the same conditions for every variant before the
-  first delete (`api.conditions.check`), so that a refusal finds nothing deleted. The bound of a
+  for the delete of every version, conditional or not, so that the deletes of one package's
+  versions follow each other; `deletion.check` reads the version again by its digest, its
+  `created_at`, the package's versions for `format.Condition.Rank` and its `journal_state` under
+  them, and `deletion.record` deletes the rows by digest before the locks are released; a
+  dist-tag move checks under the journal lock that its version exists
+  (`journal.checkVersions`). The rank is `api.RankOf`, of the version where the request read it,
+  in the order of the list (`api.Ranks`, which `lajstrom admin retention` decides with), and
+  the rules `api.KeepRules.Keeps`. The API checks the same conditions for every variant before
+  the first delete (`api.conditions.check`), so that a refusal finds nothing deleted. The bound of a
   `/v2` push's time is `facade.handler.checkCreated`, before the facade asks the registry; the
   repeat of a manifest the repo has passes, as it writes nothing.
 - **Tests.** `TestConditionalDelete`, `TestConditionalDeletePointers` (the lock order),
@@ -1370,7 +1376,10 @@ longer than `reconcile.graceAge` is outside them
   `oras.sh` (a manifest created a year back).
 - **When violated.** A delete that removed a version re-published or dist-tagged after the read
   leaves the newer version's rows without a manifest, which reindex removes, or a dist-tag
-  naming a version that is gone, which the packument leaves out; nothing reports it.
+  naming a version that is gone, which the packument leaves out; one that removed a version the
+  rank rules keep leaves the package with fewer versions than the rules, or none; nothing
+  reports it. Reindex's prune of a version whose manifest the registry lost is no delete through
+  Lajstrom and takes no lock (INV-5).
 - **Status.** `holds`.
 
 ## Webhooks
