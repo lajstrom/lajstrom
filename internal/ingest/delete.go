@@ -391,7 +391,9 @@ const maxManifestBytes = 16 << 20
 // format, conditional or not, takes its package's journal lock first, which every move of a
 // dist-tag and every other delete of a version of the package holds: so a condition checked
 // under it, a pointer or the rank among the package's versions, still holds when the rows go.
-// The journal lock before a tag lock, never the other way.
+// The journal lock before a tag lock, never the other way. A replica runs one delete of a
+// version under its locks at a time (Pipeline.versionDeletes); the others wait for it holding no
+// connection.
 func (d *deletion) locked(ctx context.Context, fn func(context.Context) error) error {
 	key := d.target.Digest
 	switch {
@@ -405,6 +407,12 @@ func (d *deletion) locked(ctx context.Context, fn func(context.Context) error) e
 		// The package's journal lock is keyed by its name_oci, where its journal is, also for a
 		// version whose manifest is at another form of it (#642).
 		journal := ociName(d.repo, d.pkg.NameOCI)
+		select {
+		case d.p.versionDeletes <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() { <-d.p.versionDeletes }()
 		return d.p.index.WithReferrersLock(ctx, journal, profile.EmptyConfig.Digest, tagLocked)
 	}
 	return tagLocked(ctx)

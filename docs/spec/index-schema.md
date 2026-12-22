@@ -868,8 +868,12 @@ alone; a referrer push, a push by tag and the delete of a manifest that is no ve
 lock alone, and a publish's push the lock of its tag alone. So two operations never wait on each
 other crosswise. On Postgres the delete of a
 version holds two connections of the pool for the locks and a third for the transaction of its
-rows, as a journal append holds one for its lock and one for its transaction: when the pool is
-exhausted, a delete that waits for a connection waits until one is free or its request ends.
+rows, as a journal append holds one for its lock and one for its transaction. So that deletes at
+once cannot take every connection while each holds its locks and waits for one more, a replica
+runs one delete of a version under its locks at a time, and the next waits for it holding no
+connection (`ingest.Pipeline`, as the proxy holds one upstream tag's lock at a time). When the
+pool is exhausted all the same, a delete that waits for a connection waits until one is free or
+its request ends.
 
 On a managed repo a referrer's subject must be a manifest of the repository (http-routing.md §2,
 PUT). Ingest checks it before any lock, then pushes the referrer under the referrers lock of its
