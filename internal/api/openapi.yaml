@@ -1000,6 +1000,52 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/archive:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: getArchive
+      summary: >-
+        The version whole as an OCI image layout in a tar (read, then the policy as a download,
+        surface browse; #1446): oci-layout, index.json and every blob as the registry holds it; in
+        an oci repo the image index with all its manifests, or one with platform.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, only the manifest of an image index for os/arch[/variant]."
+          schema: {type: string}
+      responses:
+        "200":
+          description: The OCI image layout, as an attachment.
+          content:
+            application/x-tar:
+              schema: {type: string, format: binary}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
   /api/v1/repos/{format}/{repo}/versions:delete:
     parameters:
       - $ref: "#/components/parameters/format"
