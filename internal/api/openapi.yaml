@@ -618,6 +618,10 @@ paths:
           in: query
           description: The variant; required when the version has more than one.
           schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
+          schema: {type: string}
       responses:
         "200":
           description: The manifest's config and layers.
@@ -659,6 +663,10 @@ paths:
         - name: variant
           in: query
           description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
           schema: {type: string}
         - name: decompress
           in: query
@@ -715,6 +723,10 @@ paths:
           in: query
           description: The variant; required when the version has more than one.
           schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
+          schema: {type: string}
         - $ref: "#/components/parameters/limit"
         - $ref: "#/components/parameters/cursor"
       responses:
@@ -763,6 +775,10 @@ paths:
         - name: variant
           in: query
           description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
           schema: {type: string}
         - name: path
           in: query
@@ -4037,18 +4053,32 @@ components:
         createdAt: {type: string, format: date-time, description: "The referrer's org.opencontainers.image.created, when it has one."}
         indexedAt: {type: string, format: date-time, description: When ingest or reindex last wrote or saw the row.}
     LayerList:
-      description: The config and the layers of a variant's manifest (#1446).
+      description: >-
+        The config and the layers of a variant's manifest (#1446); of an image index asked for
+        without platform, its manifests instead.
       type: object
-      required: [variant, digest, mediaType, config, layers]
+      required: [variant, digest, mediaType]
       properties:
-        variant: {type: string}
-        digest: {type: string, description: "The manifest's digest."}
+        variant: {type: string, description: "The variant, or in an oci repo the platform asked for."}
+        digest: {type: string, description: "The manifest's digest, or the index's."}
         mediaType: {type: string}
         artifactType: {type: string}
         config: {$ref: "#/components/schemas/LayerEntry"}
         layers:
           type: array
           items: {$ref: "#/components/schemas/LayerEntry"}
+        manifests:
+          type: array
+          items: {$ref: "#/components/schemas/PlatformEntry"}
+    PlatformEntry:
+      description: A manifest of an image index, with the platform parameter that picks it.
+      type: object
+      required: [digest, mediaType, size]
+      properties:
+        digest: {type: string}
+        mediaType: {type: string}
+        size: {type: integer, format: int64}
+        platform: {type: string, description: "os/arch[/variant]"}
     LayerEntry:
       description: The config (index -1) or a layer of a manifest.
       type: object

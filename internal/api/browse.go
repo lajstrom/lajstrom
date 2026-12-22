@@ -34,8 +34,18 @@ type LayerList struct {
 	Digest       string       `json:"digest"`
 	MediaType    string       `json:"mediaType"`
 	ArtifactType string       `json:"artifactType,omitempty"`
-	Config       LayerEntry   `json:"config"`
-	Layers       []LayerEntry `json:"layers"`
+	Config       *LayerEntry  `json:"config,omitempty"`
+	Layers       []LayerEntry `json:"layers,omitempty"`
+	// Manifests are an image index's, asked for without ?platform=.
+	Manifests []PlatformEntry `json:"manifests,omitempty"`
+}
+
+// PlatformEntry is a manifest of an image index, with the ?platform= that picks it.
+type PlatformEntry struct {
+	Digest    string `json:"digest"`
+	MediaType string `json:"mediaType"`
+	Size      int64  `json:"size"`
+	Platform  string `json:"platform,omitempty"`
 }
 
 // LayerEntry is the config or a layer of a manifest. Index is the layer's place in the manifest,
@@ -58,12 +68,26 @@ type browsed struct {
 	prov provider.Provider
 	name string // the OCI repository, as the provider names it
 	m    ocispec.Manifest
+	// index is an image index asked for without ?platform= (an oci repo): GET …/layers answers its
+	// manifests, every other route 400.
+	index *ocispec.Index
+}
+
+// needManifest is 400 naming the platforms when b is an index without ?platform=.
+func (b *browsed) needManifest() error {
+	if b.index == nil {
+		return nil
+	}
+	return invalid("platform: %s is an image index; name one of %s", b.v.Digest, strings.Join(platformsOf(*b.index), ", "))
 }
 
 // browseVersion returns the variant of the request's version (read on the repo, checked first;
 // one variant, or the one ?variant= names), decided by the policy (checkBrowse), and its
 // manifest read from the registry as GET …/manifest reads it.
 func (h *handler) browseVersion(r *http.Request) (*browsed, error) {
+	if r.PathValue("format") == "oci" {
+		return h.browseImage(r)
+	}
 	repo, pkg, rows, err := h.registryVariants(r, "browse a version of")
 	if err != nil {
 		return nil, err
@@ -97,11 +121,193 @@ func (h *handler) browseVersion(r *http.Request) (*browsed, error) {
 	if err := json.Unmarshal(e.Manifest, &b.m); err != nil {
 		return nil, fmt.Errorf("api: the manifest %s: %w", v.Digest, err)
 	}
-	if b.m.MediaType != "" && b.m.MediaType != ocispec.MediaTypeImageManifest {
+	if !imageManifest(b.m.MediaType) {
 		return nil, &clientError{msg: fmt.Sprintf("the manifest %s is %s: browsing reads image manifests", v.Digest, b.m.MediaType),
 			err: format.ErrUnsupported}
 	}
 	return b, nil
+}
+
+// The media types of a Docker image manifest and manifest list, which an oci repo holds besides
+// the OCI ones.
+const (
+	mediaTypeDockerManifest = "application/vnd.docker.distribution.manifest.v2+json"
+	mediaTypeDockerList     = "application/vnd.docker.distribution.manifest.list.v2+json"
+)
+
+func imageManifest(mt string) bool {
+	return mt == "" || mt == ocispec.MediaTypeImageManifest || mt == mediaTypeDockerManifest
+}
+
+func imageIndex(mt string) bool {
+	return mt == ocispec.MediaTypeImageIndex || mt == mediaTypeDockerList
+}
+
+// browseImage is browseVersion in an oci repo (docs/api.md, Browse a version): {name} is the
+// repository path below the repo, {version} a tag or a digest, resolved through the registry, and
+// an image index takes ?platform=<os>/<arch>[/<variant>]. The policy decides on the path, the tag
+// ("" for a digest) and the digest the reference resolved to, as a pull of /v2 does. An index
+// without ?platform= is answered by GET …/layers with its manifests, and is 400 elsewhere.
+func (h *handler) browseImage(r *http.Request) (*browsed, error) {
+	b, rr, err := h.imageRepository(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.Context()
+	path, ref := b.pkg.Name, r.PathValue("version")
+	what := fmt.Sprintf("%s:%s in %s/%s", path, ref, b.repo.Format, b.repo.Name)
+	desc, err := rr.Resolve(ctx, ref)
+	if errors.Is(err, provider.ErrNotFound) {
+		return nil, &clientError{msg: "the registry does not have " + what, err: err}
+	} else if err != nil {
+		return nil, fmt.Errorf("api: %s: %w", what, err)
+	}
+	tag := ref
+	if _, err := digest.Parse(ref); err == nil {
+		tag = ""
+	}
+	if err := h.checkBrowse(r, policy.Subject{Repo: *b.repo, Name: path, Version: tag, Digest: desc.Digest}); err != nil {
+		return nil, err
+	}
+	raw, err := h.fetchManifest(ctx, rr, desc, what)
+	if err != nil {
+		return nil, err
+	}
+	b.v = index.Version{Version: ref, Digest: desc.Digest}
+	if imageIndex(desc.MediaType) {
+		if desc, raw, err = h.pickPlatform(r, rr, b, raw, what); err != nil || b.index != nil {
+			return b, err
+		}
+	}
+	if !imageManifest(desc.MediaType) {
+		return nil, &clientError{msg: fmt.Sprintf("%s is %s: browsing reads image manifests", what, desc.MediaType), err: format.ErrUnsupported}
+	}
+	if err := json.Unmarshal(raw, &b.m); err != nil {
+		return nil, fmt.Errorf("api: the manifest %s: %w", desc.Digest, err)
+	}
+	return b, nil
+}
+
+// imageRepository returns the browsing of an image of the request's oci repo, its repo and path
+// set, and the OCI repository that holds it: read on the repo checked first, a group refused, a
+// path with an empty, `.` or `..` component 400.
+func (h *handler) imageRepository(r *http.Request) (*browsed, provider.Repository, error) {
+	f, name := r.PathValue("format"), r.PathValue("repo")
+	if err := h.allow(r, auth.ActionRead, f, name); err != nil {
+		return nil, nil, err
+	}
+	if h.providers == nil {
+		return nil, nil, &clientError{msg: "reading the registry is not enabled in this server", err: format.ErrUnsupported}
+	}
+	ctx := r.Context()
+	repo, err := h.repos.Index.GetRepo(ctx, f, name)
+	if err != nil {
+		return nil, nil, repoError("browse an image of", f, name, err)
+	}
+	if repo.Kind == index.KindGroup {
+		return nil, nil, &clientError{msg: fmt.Sprintf("%s/%s is a group: browse the image in its member", f, name), err: format.ErrUnsupported}
+	}
+	path := r.PathValue("name")
+	for _, c := range strings.Split(path, "/") {
+		if c == "" || c == "." || c == ".." {
+			return nil, nil, invalid("name: %q is not a repository path", path)
+		}
+	}
+	prov, ok := h.providers.Provider(repo.Registry)
+	if !ok || prov == nil {
+		return nil, nil, fmt.Errorf("api: repo %s/%s: registry %q is not configured", repo.Format, repo.Name, repo.Registry)
+	}
+	base := strings.Trim(repo.Prefix, "/")
+	if base == "" {
+		base = repo.Format + "/" + repo.Name
+	}
+	oname := base + "/" + path
+	rr, err := prov.Repository(ctx, oname)
+	if err != nil {
+		return nil, nil, fmt.Errorf("api: repository %s: %w", oname, err)
+	}
+	return &browsed{repo: repo, pkg: &index.Package{Name: path}, prov: prov, name: oname}, rr, nil
+}
+
+// pickPlatform picks the manifest of the index raw that ?platform= names, and reads it; without
+// ?platform= it keeps the index in b.index (GET …/layers answers its manifests).
+func (h *handler) pickPlatform(r *http.Request, rr provider.Repository, b *browsed, raw []byte, what string) (ocispec.Descriptor, []byte, error) {
+	var ix ocispec.Index
+	if err := json.Unmarshal(raw, &ix); err != nil {
+		return ocispec.Descriptor{}, nil, fmt.Errorf("api: the index %s: %w", b.v.Digest, err)
+	}
+	want := r.URL.Query().Get("platform")
+	if want == "" {
+		b.index = &ix
+		return ocispec.Descriptor{}, nil, nil
+	}
+	m, ok := platformManifest(ix, want)
+	if !ok {
+		return ocispec.Descriptor{}, nil, &clientError{msg: fmt.Sprintf("the index %s has no manifest for %s (it has %s)", b.v.Digest, want,
+			strings.Join(platformsOf(ix), ", ")), err: index.ErrNotFound}
+	}
+	raw, err := h.fetchManifest(r.Context(), rr, m, what+" for "+want)
+	if err != nil {
+		return ocispec.Descriptor{}, nil, err
+	}
+	b.v.Variant, b.v.Digest = want, m.Digest
+	return m, raw, nil
+}
+
+// fetchManifest reads the manifest desc from rr, at most h.maxManifest bytes, and checks its digest.
+func (h *handler) fetchManifest(ctx context.Context, rr provider.Repository, desc ocispec.Descriptor, what string) ([]byte, error) {
+	if desc.Size > h.maxManifest {
+		return nil, fmt.Errorf("api: %s is %d bytes, more than %d", what, desc.Size, h.maxManifest)
+	}
+	rc, err := rr.Fetch(ctx, desc)
+	if errors.Is(err, provider.ErrNotFound) {
+		return nil, &clientError{msg: "the registry does not have " + what, err: err}
+	} else if err != nil {
+		return nil, fmt.Errorf("api: %s: %w", what, err)
+	}
+	defer func() { _ = rc.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(rc, h.maxManifest+1))
+	if err != nil {
+		return nil, fmt.Errorf("api: %s: %w", what, err)
+	}
+	if digest.FromBytes(raw) != desc.Digest {
+		return nil, fmt.Errorf("api: %s: the registry's bytes do not have the digest %s", what, desc.Digest)
+	}
+	return raw, nil
+}
+
+// platformOf is a manifest's platform as ?platform= names it: os/arch, then /variant when it has one.
+func platformOf(p *ocispec.Platform) string {
+	if p == nil {
+		return ""
+	}
+	s := p.OS + "/" + p.Architecture
+	if p.Variant != "" {
+		s += "/" + p.Variant
+	}
+	return s
+}
+
+func platformsOf(ix ocispec.Index) []string {
+	out := make([]string, 0, len(ix.Manifests))
+	for _, m := range ix.Manifests {
+		if p := platformOf(m.Platform); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// platformManifest is the manifest of the index for want, os/arch[/variant]: os/arch alone takes
+// the first manifest of that os and architecture, whatever its variant.
+func platformManifest(ix ocispec.Index, want string) (ocispec.Descriptor, bool) {
+	for _, m := range ix.Manifests {
+		p := platformOf(m.Platform)
+		if p == want || (m.Platform != nil && strings.Count(want, "/") == 1 && m.Platform.OS+"/"+m.Platform.Architecture == want) {
+			return m, true
+		}
+	}
+	return ocispec.Descriptor{}, false
 }
 
 // checkBrowse decides s with the server's policy (docs/spec/policy.md §6.7): a decision other
@@ -124,12 +330,24 @@ func (h *handler) listLayers(_ http.ResponseWriter, r *http.Request) (int, any, 
 	if err != nil {
 		return 0, nil, err
 	}
+	if b.index != nil {
+		out := LayerList{Variant: b.v.Variant, Digest: b.v.Digest.String(), MediaType: b.index.MediaType, Manifests: []PlatformEntry{}}
+		if out.MediaType == "" {
+			out.MediaType = ocispec.MediaTypeImageIndex
+		}
+		for _, m := range b.index.Manifests {
+			out.Manifests = append(out.Manifests, PlatformEntry{Digest: m.Digest.String(), MediaType: m.MediaType, Size: m.Size,
+				Platform: platformOf(m.Platform)})
+		}
+		return http.StatusOK, out, nil
+	}
+	cfg := layerEntry(-1, b.m.Config)
+	cfg.Archive = nil
 	out := LayerList{Variant: b.v.Variant, Digest: b.v.Digest.String(), MediaType: b.m.MediaType, ArtifactType: b.m.ArtifactType,
-		Config: layerEntry(-1, b.m.Config), Layers: make([]LayerEntry, len(b.m.Layers))}
+		Config: &cfg, Layers: make([]LayerEntry, len(b.m.Layers))}
 	if out.MediaType == "" {
 		out.MediaType = ocispec.MediaTypeImageManifest
 	}
-	out.Config.Archive = nil
 	for i, l := range b.m.Layers {
 		out.Layers[i] = layerEntry(i, l)
 	}
@@ -174,6 +392,9 @@ func encrypted(d ocispec.Descriptor) bool {
 // layerOf returns the descriptor of the config or the layer of the manifest whose digest is the
 // request's {digest}; one the manifest does not name is 404.
 func (b *browsed) layerOf(r *http.Request) (ocispec.Descriptor, error) {
+	if err := b.needManifest(); err != nil {
+		return ocispec.Descriptor{}, err
+	}
 	d, err := digest.Parse(r.PathValue("digest"))
 	if err != nil {
 		return ocispec.Descriptor{}, invalid("digest: %v", err)
