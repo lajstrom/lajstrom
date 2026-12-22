@@ -51,6 +51,12 @@ type Pipeline struct {
 	// later holds the claims that the database did not release (releaseLater).
 	later laterReleases
 
+	// versionDeletes holds the one delete of a version this replica may run under its two locks
+	// at a time (deletion.locked): each holds a connection of the pool for each lock and a third
+	// for the transaction of its rows, so that two at once could take every connection of a small
+	// pool while each waits for one more.
+	versionDeletes chan struct{}
+
 	// policy is Options.Policy: nil refuses nothing.
 	policy *policy.Decider
 
@@ -119,6 +125,8 @@ func New(o Options) *Pipeline {
 		webhooks:  o.Webhooks,
 		policy:    o.Policy,
 		enc:       o.Encryption,
+
+		versionDeletes: make(chan struct{}, 1),
 
 		visibility:     o.VisibilityTimeout,
 		sessionTimeout: o.SessionTimeout,
