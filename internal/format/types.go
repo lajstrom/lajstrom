@@ -253,6 +253,9 @@ type Deletion struct {
 //     *RefusedError, RefusedChanged;
 //   - UnmodifiedSince is not zero and the version's publish time (versions.created_at, in whole
 //     seconds) is after it: a *RefusedError, RefusedYoung;
+//   - Rank is not nil and refuses the version among the package's versions as the index has
+//     them under the locks (the rank rules of a batch, docs/api.md): its error, a *RefusedError,
+//     RefusedKept;
 //   - Force is false and a pointer names the version (an npm dist-tag): a *RefusedError,
 //     RefusedProtected, naming the pointers.
 type Condition struct {
@@ -261,6 +264,10 @@ type Condition struct {
 	Version, Variant string
 	// UnmodifiedSince is the cut-off: a version published after it is refused. Zero: none.
 	UnmodifiedSince time.Time
+	// Rank, when not nil, is called under the locks of the delete, the package's journal lock
+	// among them, with every row of the package's versions (index.Reader.ListVersions); an error
+	// refuses the delete. Nil: no rank is checked.
+	Rank func(ctx context.Context, versions []index.Version) error
 	// Force deletes a version that pointers name.
 	Force bool
 }
@@ -277,6 +284,9 @@ const (
 	RefusedYoung Refusal = "young"
 	// RefusedProtected: a pointer names the version (409).
 	RefusedProtected Refusal = "protected"
+	// RefusedKept: a rank rule of the batch keeps the version among the package's versions as
+	// they are when it is deleted: one of the newest (412).
+	RefusedKept Refusal = "kept"
 )
 
 // Pointer names a version by its version string and can move to another: an npm dist-tag,
@@ -300,7 +310,7 @@ func PointersOf(state []index.JournalState, version string) []Pointer {
 }
 
 // RefusedError is the error of a conditional delete whose Condition failed: nothing was
-// deleted. It wraps ErrPrecondition (412) for RefusedChanged and RefusedYoung, and
+// deleted. It wraps ErrPrecondition (412) for RefusedChanged, RefusedYoung and RefusedKept, and
 // index.ErrConflict (409) for RefusedProtected.
 type RefusedError struct {
 	// Reason is the condition that failed.
@@ -313,6 +323,10 @@ type RefusedError struct {
 	PublishedAt time.Time
 	// Pointers are the pointers that name the version, for RefusedProtected, sorted.
 	Pointers []Pointer
+	// Rank is the version's place among those it is ranked with, 1 the newest, and Rule the rule
+	// that keeps it (`keepLast 2`), for RefusedKept.
+	Rank int
+	Rule string
 }
 
 func (e *RefusedError) Error() string {
@@ -327,6 +341,9 @@ func (e *RefusedError) Error() string {
 	case RefusedYoung:
 		return fmt.Sprintf("%s was published at %s, after the cut-off; nothing was deleted", e.Subject,
 			e.PublishedAt.UTC().Format(time.RFC3339))
+	case RefusedKept:
+		return fmt.Sprintf("%s is rank %d among its package's versions now, which %s keeps; nothing was deleted", e.Subject,
+			e.Rank, e.Rule)
 	case RefusedProtected:
 	}
 	names := make([]string, len(e.Pointers))

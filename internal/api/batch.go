@@ -16,12 +16,13 @@ import (
 )
 
 // BatchDeleteRequest is the body of POST …/versions:delete (docs/api.md, Delete versions in a
-// batch).
+// batch); its KeepRules are the rank rules every item is checked against.
 type BatchDeleteRequest struct {
 	Items  []BatchDeleteItem `json:"items"`
 	Cutoff string            `json:"cutoff"`
 	DryRun bool              `json:"dryRun"`
 	Job    string            `json:"job"`
+	KeepRules
 }
 
 // BatchDeleteItem is one version of a batch: its package, its version string and the digests
@@ -90,10 +91,13 @@ func (h *handler) deleteVersions(w http.ResponseWriter, r *http.Request) (int, a
 	if err != nil {
 		return 0, nil, repoError("delete versions in", f, name, err)
 	}
+	if err := req.KeepRules.check(repo.Format); err != nil {
+		return 0, nil, err
+	}
 	if req.Job == "" {
 		req.Job = index.NewUID(h.repos.now())
 	}
-	c := conditions{since: cutoff}
+	c := conditions{since: cutoff, keep: req.KeepRules}
 	res := BatchDeleteResult{Job: req.Job, DryRun: req.DryRun, Results: make([]BatchItemResult, len(items))}
 	for i, it := range items {
 		if ctx.Err() != nil {
@@ -191,6 +195,7 @@ func (h *handler) deleteItem(r *http.Request, repo *index.Repo, it BatchDeleteIt
 			res.LastModified = &at
 		case format.RefusedProtected:
 			res.Pointers = refused.Pointers
+		case format.RefusedKept: // the message names the rank and the rule
 		}
 	case errors.Is(err, index.ErrNotFound):
 		res.Status = statusGone

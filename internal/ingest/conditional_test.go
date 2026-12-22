@@ -1,6 +1,7 @@
 package ingest_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -249,4 +250,60 @@ func TestConditionalDeleteRepublishRace(t *testing.T) {
 		}
 	}
 	t.Logf("outcomes: %v", outcomes)
+}
+
+// TestConditionalDeleteRank: a delete whose Condition.Rank refuses is refused with its error and
+// changes nothing; Rank gets the package's versions under the locks of the delete, the package's
+// journal lock first, which every delete of a version takes, of any format and with a condition
+// or not. So a delete of another version of the package that comes while the rank is checked
+// (here: a delete of the newest, while the delete of the one before it checks that a newer one
+// is left) waits until the checked delete has written its rows, and the rank it checked still
+// holds when it deletes (#72; found with a TLA+ model of retention).
+func TestConditionalDeleteRank(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	rec := &lockRecorder{Store: e.st}
+	opts := e.options(e.prov)
+	opts.Index = rec
+	e.pipe = ingest.New(opts)
+	d1, d2 := publishRaw(t, e, "notes", "1.0", "first"), publishRaw(t, e, "notes", "2.0", "second")
+	kept := &format.RefusedError{Reason: format.RefusedKept, Subject: "version 1.0", Rank: 1, Rule: "keepNewest"}
+	_, err := e.pipe.Delete(ctx, e.repo, conditional("notes", "1.0", d1, format.Condition{
+		Rank: func(context.Context, []index.Version) error { return kept }}), alice)
+	if refused := wantRefused(t, err, format.RefusedKept); refused != kept || len(e.rows(t).Versions) != 2 || len(e.rows(t).Audit) != 2 {
+		t.Fatalf("refused %v; rows %+v", err, e.rows(t))
+	}
+
+	rec.locks = nil
+	var other sync.WaitGroup
+	var otherErr error
+	early := false
+	rank := func(_ context.Context, rows []index.Version) error {
+		if !slices.ContainsFunc(rows, func(v index.Version) bool { return v.Version == "2.0" }) {
+			return kept
+		}
+		done := make(chan struct{})
+		other.Go(func() {
+			defer close(done)
+			_, otherErr = e.pipe.Delete(context.Background(), e.repo, format.Deletion{Path: "notes", Reference: d2.String()}, bob)
+		})
+		select {
+		case <-done:
+			early = true
+		case <-time.After(100 * time.Millisecond):
+		}
+		return nil
+	}
+	_, err = e.pipe.Delete(ctx, e.repo, conditional("notes", "1.0", d1, format.Condition{Rank: rank}), alice)
+	must(t, err)
+	other.Wait()
+	must(t, otherErr)
+	if early {
+		t.Errorf("the delete of 2.0 went through while the delete of 1.0 checked its rank")
+	}
+	journal := "raw/scratch/notes@" + profile.EmptyConfig.Digest.String()
+	same(t, "locks", []string{journal, "raw/scratch/notes@" + d1.String(), journal, "raw/scratch/notes@" + d2.String()}, rec.locks)
+	if audit := e.rows(t).Audit; len(audit) != 4 || audit[1].Digest != d1 || audit[0].Digest != d2 {
+		t.Errorf("audit rows, newest first: %+v, want the delete of 1.0, then of 2.0", audit)
+	}
 }

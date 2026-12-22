@@ -1006,9 +1006,10 @@ curl -s -X DELETE "$LAJSTROM/api/v1/repos/npm/internal/packages/@acme%2Fwidgets/
 ### Delete versions in a batch: `POST /api/v1/repos/<format>/<name>/versions:delete`
 
 The delete of a retention job: a list of versions, each with the digests of its variants as the
-client read them, and the job's cut-off. Each item is checked and deleted on its own, under its
-own locks, with the conditions of the single delete: its digests as `If-Match`, the cut-off as
-`If-Unmodified-Since`, and pointers always refused (a batch is never forced). The batch is not
+client read them, the job's cut-off, and its rank rules. Each item is checked and deleted on its
+own, under its own locks, with the conditions of the single delete: its digests as `If-Match`,
+the cut-off as `If-Unmodified-Since`, and pointers always refused (a batch is never forced);
+and the rank rules against the versions its package has when it is deleted. The batch is not
 all-or-nothing, and a rerun is idempotent: an item deleted the first time is `gone` the second.
 It needs `delete` on the repo, checked before the body is read; `404` when the repo does not
 exist.
@@ -1018,7 +1019,9 @@ exist.
   "items": [{"package": "@acme/widgets", "version": "1.0.0", "digests": ["sha256:…"]}],
   "cutoff": "2026-08-01T00:00:00Z",
   "dryRun": true,
-  "job": "retention-2026-11-11"
+  "job": "retention-2026-11-11",
+  "keepLast": 10,
+  "keepNewest": true
 }
 ```
 
@@ -1026,8 +1029,20 @@ exist.
 RFC 3339 time (absent: none), `dryRun` checks every item and deletes nothing, and `job` names the
 batch in the audit rows (`details.job`, with `details.token`), up to 64 letters, digits, `.`, `_`
 and `-`, starting with a letter or a digit; without it the server makes one. A client that sends
-one job in several requests ties them together. The answer is `200` with a result per item, in
-the order of the request:
+one job in several requests ties them together.
+
+The rank rules keep a version by its place among its package's versions, newest first as
+[List versions](#list-versions-get-apiv1reposformatnamepackagespackageversions) has them: among
+all of them, or in a maven repo a release among the releases and a SNAPSHOT build among the
+builds of its SNAPSHOT version. `keepLast` keeps the newest N (of a maven package, the releases),
+`keepBuilds` the newest N builds of each SNAPSHOT version (maven only, else `400`), `keepNewest`
+the newest; each is optional, a negative count is `400`, and without any no rank is checked.
+The server ranks each item again when it deletes it, under its package's lock, which every
+delete of a version takes: a version deleted after the client listed moves the item up, and an
+item the rules keep then is `kept`, not deleted. The item keeps the place it had when the
+request read it, its own variants deleted one by one included.
+
+The answer is `200` with a result per item, in the order of the request:
 
 ```json
 {
@@ -1047,6 +1062,7 @@ the order of the request:
 | `changed` | has other digests than the item's: published again, or a variant added or removed; `digests` has them now |
 | `protected` | a pointer names it; `pointers` has them |
 | `young` | was published after the cut-off; `lastModified` says when |
+| `kept` | a rank rule keeps it among the versions its package has now: `message` names its rank and the rule (`keepLast 10`) |
 | `gone` | does not exist, or its package does not: deleted meanwhile, or by an earlier run |
 | `error` | failed otherwise, `message` says why; the other items go on. A registry that cannot delete manifests fails every item so. When the request ends (its client went away), the item in flight finishes and the items after it are not attempted: `error`, with the message `not attempted`, and one warning in the server's log with their count |
 

@@ -19,6 +19,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/index"
 	"github.com/lajstrom/lajstrom/internal/index/reindex"
 	"github.com/lajstrom/lajstrom/internal/ingest"
+	"github.com/lajstrom/lajstrom/internal/oci/profile"
 	"github.com/lajstrom/lajstrom/internal/provider"
 )
 
@@ -106,7 +107,8 @@ func TestDeleteVersion(t *testing.T) {
 				t.Errorf("Deleted = %+v, want %s, version 1.0, 4 referrers", got, subject.Digest)
 			}
 			wantVersionGone(t, e, a)
-			same(t, "locks", []string{"raw/scratch/notes@" + subject.Digest.String()}, rec.locks)
+			same(t, "locks: the package's journal lock, then the tag lock", []string{"raw/scratch/notes@" + profile.EmptyConfig.Digest.String(),
+				"raw/scratch/notes@" + subject.Digest.String()}, rec.locks)
 		})
 	}
 }
@@ -239,7 +241,8 @@ func TestDeleteOrphan(t *testing.T) {
 	if ev := rows.Audit[0]; ev.Action != "delete" || ev.Digest != subject.Digest || ev.State != index.AuditOK {
 		t.Errorf("audit event %+v, want the delete of %s, ok", ev, subject.Digest)
 	}
-	same(t, "locks", []string{"raw/scratch/notes@" + subject.Digest.String()}, rec.locks)
+	same(t, "locks", []string{"raw/scratch/notes@" + profile.EmptyConfig.Digest.String(), "raw/scratch/notes@" + subject.Digest.String()},
+		rec.locks)
 	if names, err := e.prov.ListRepositories(t.Context(), ""); err != nil || len(names) != 0 || len(rec.pushes) != 0 {
 		t.Errorf("the backend was written: repositories %v (%v), pushes %v", names, err, rec.pushes)
 	}
