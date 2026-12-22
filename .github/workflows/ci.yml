@@ -699,6 +699,8 @@ jobs:
         # Only file fingerprints are sent, never source code. The free OSSKB endpoint is shared
         # by every GitHub runner and gets rate-limited; when the service is unavailable the
         # scan is reported as skipped instead of failing the build. A real match still fails.
+        # Since 2026-12-22 OSSKB answers 504 "The OSSKB service has been SUSPENDED": every scan
+        # without SCANOSS_API_KEY is skipped, with a warning that says so.
         # A scan that runs past 4 minutes counts as an unavailable service too (timeout(1) exits
         # 124), so that the job's limit is not what ends it.
         run: |
@@ -721,7 +723,12 @@ jobs:
             echo "SCAN_STATE=scanned" >> "${GITHUB_ENV}"
             exit 0
           fi
-          if [ "$rc" -eq 124 ] || grep -qiE "rate limit|503|unavailable|ConnectionError|timed out" "${RUNNER_TEMP}/scanoss.log"; then
+          if grep -qiE "SUSPENDED" "${RUNNER_TEMP}/scanoss.log"; then
+            echo "SCAN_STATE=skipped-api-unavailable" >> "${GITHUB_ENV}"
+            echo "::warning::snippet-scan: the free OSSKB service is suspended (HTTP 504); scan skipped. Set the SCANOSS_API_KEY secret to scan through api.scanoss.com"
+            exit 0
+          fi
+          if [ "$rc" -eq 124 ] || grep -qiE "rate limit|503|504|unavailable|ConnectionError|timed out" "${RUNNER_TEMP}/scanoss.log"; then
             echo "SCAN_STATE=skipped-api-unavailable" >> "${GITHUB_ENV}"
             echo "::warning::snippet-scan: SCANOSS API unavailable (rate limit, outage, or no result within 240 s, exit ${rc}); scan skipped for this run"
             exit 0
