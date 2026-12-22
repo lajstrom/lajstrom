@@ -47,13 +47,18 @@ func cliCreate(t *testing.T, cfg string, args ...string) auth.CreatedToken {
 	return c
 }
 
+// fixedExpiry is the expiry the CLI tests give with --expires as a date, midnight UTC 40 days
+// ahead (a fixed date passes, and a date in the past is refused): summary shows it as it is, and
+// any other expiry, counted from the clock (--expires 30d), as "expires".
+var fixedExpiry = time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 40)
+
 // summary is what the CLI tests compare of a created token: kind, owner, name, scopes, expiry,
 // and whether the secret has the prefix of the kind and the hash prefix is the secret's.
 func summary(c auth.CreatedToken) string {
 	expires := "never"
 	if c.ExpiresAt != nil {
 		expires = "expires"
-		if c.ExpiresAt.Year() == 2027 && c.ExpiresAt.Month() == time.January {
+		if c.ExpiresAt.Equal(fixedExpiry) {
 			expires = c.ExpiresAt.Format(time.RFC3339)
 		}
 	}
@@ -69,13 +74,13 @@ func summary(c auth.CreatedToken) string {
 func TestAdminToken(t *testing.T) {
 	cfg, dsn := tokenCLI(t)
 	pat := cliCreate(t, cfg, "--user", "alice", "--name", "laptop")
-	dated := cliCreate(t, cfg, "--user", "alice", "--name", "dated", "--scopes", "read", "--expires", "2027-01-31T00:00:00Z")
+	dated := cliCreate(t, cfg, "--user", "alice", "--name", "dated", "--scopes", "read", "--expires", fixedExpiry.Format(time.RFC3339))
 	dep := cliCreate(t, cfg, "--repo", "raw/scratch", "--name", "ci", "--scopes", "write,read", "--expires", "30d")
 	forever := cliCreate(t, cfg, "--repo", "raw/scratch", "--name", "forever", "--scopes", "read")
 	got := strings.Join([]string{summary(pat), summary(dated), summary(dep), summary(forever)}, "\n")
 	want := strings.Join([]string{
 		"pat alice laptop [] expires secret:true",
-		"pat alice dated [read] 2027-01-31T00:00:00Z secret:true",
+		"pat alice dated [read] " + fixedExpiry.Format(time.RFC3339) + " secret:true",
 		"deploy raw/scratch ci [read write] expires secret:true",
 		"deploy raw/scratch forever [read] never secret:true",
 	}, "\n")
@@ -90,7 +95,7 @@ func TestAdminToken(t *testing.T) {
 			wantOut: "ID  KIND  NAME    SCOPES  EXPIRES               LAST USED  REVOKED               HASH\n" +
 				fmt.Sprintf("%d   pat   laptop  all     %s  never      20", pat.ID, pat.ExpiresAt.Format(time.RFC3339))},
 		{args: []string{"admin", "token", "list", "--user", "alice"},
-			wantOut: fmt.Sprintf("dated   read    2027-01-31T00:00:00Z  never      -                     %s\n", dated.HashPrefix)},
+			wantOut: fmt.Sprintf("dated   read    %s  never      -                     %s\n", fixedExpiry.Format(time.RFC3339), dated.HashPrefix)},
 		{args: []string{"admin", "token", "list", "--repo", "raw/scratch"}, wantOut: "deploy  forever  read        never  "},
 		{args: []string{"admin", "token", "list", "--repo", "raw/scratch"}, wantOut: "deploy  ci       read,write  20"},
 		{args: []string{"admin", "token", "create", "--user", "alice", "--repo", "raw/scratch", "--name", "x"},
