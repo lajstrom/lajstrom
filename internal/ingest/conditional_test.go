@@ -256,9 +256,9 @@ func TestConditionalDeleteRepublishRace(t *testing.T) {
 // changes nothing; Rank gets the package's versions under the locks of the delete, the package's
 // journal lock first, which every delete of a version takes, of any format and with a condition
 // or not. So a delete of another version of the package that comes while the rank is checked
-// (here: a delete of the newest, while the delete of the one before it checks that a newer one
-// is left) waits until the checked delete has written its rows, and the rank it checked still
-// holds when it deletes (#72; found with a TLA+ model of retention).
+// (here: a delete of the newest through another replica, while the delete of the one before it
+// checks that a newer one is left) waits until the checked delete has written its rows, and the
+// rank it checked still holds when it deletes (#72; found with a TLA+ model of retention).
 func TestConditionalDeleteRank(t *testing.T) {
 	ctx := t.Context()
 	e := newEnv(t)
@@ -274,6 +274,7 @@ func TestConditionalDeleteRank(t *testing.T) {
 		t.Fatalf("refused %v; rows %+v", err, e.rows(t))
 	}
 
+	replica := ingest.New(opts) // another replica on the same database: only the journal lock orders the two
 	rec.locks = nil
 	var other sync.WaitGroup
 	var otherErr error
@@ -285,7 +286,7 @@ func TestConditionalDeleteRank(t *testing.T) {
 		done := make(chan struct{})
 		other.Go(func() {
 			defer close(done)
-			_, otherErr = e.pipe.Delete(context.Background(), e.repo, format.Deletion{Path: "notes", Reference: d2.String()}, bob)
+			_, otherErr = replica.Delete(context.Background(), e.repo, format.Deletion{Path: "notes", Reference: d2.String()}, bob)
 		})
 		select {
 		case <-done:
@@ -306,4 +307,39 @@ func TestConditionalDeleteRank(t *testing.T) {
 	if audit := e.rows(t).Audit; len(audit) != 4 || audit[1].Digest != d1 || audit[0].Digest != d2 {
 		t.Errorf("audit rows, newest first: %+v, want the delete of 1.0, then of 2.0", audit)
 	}
+}
+
+// TestVersionDeletesOneAtATime: a replica runs one delete of a version under its two locks at a
+// time, so that deletes at once cannot take every connection of a small pool while each holds
+// its locks and waits for one more for its rows; the next waits holding no lock, here a delete
+// of a version of another package while the first holds its locks.
+func TestVersionDeletesOneAtATime(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	rec := &lockRecorder{Store: e.st}
+	opts := e.options(e.prov)
+	opts.Index = rec
+	e.pipe = ingest.New(opts)
+	d1, d2 := publishRaw(t, e, "notes", "1.0", "first"), publishRaw(t, e, "other", "1.0", "second")
+	locks := func() []string { rec.mu.Lock(); defer rec.mu.Unlock(); return slices.Clone(rec.locks) }
+	rec.locks = nil
+	var other sync.WaitGroup
+	var otherErr error
+	var during []string
+	hold := func(context.Context, []index.Version) error {
+		other.Go(func() {
+			_, otherErr = e.pipe.Delete(context.Background(), e.repo, format.Deletion{Path: "other", Reference: d2.String()}, bob)
+		})
+		time.Sleep(100 * time.Millisecond)
+		during = locks()
+		return nil
+	}
+	_, err := e.pipe.Delete(ctx, e.repo, conditional("notes", "1.0", d1, format.Condition{Rank: hold}), alice)
+	must(t, err)
+	other.Wait()
+	must(t, otherErr)
+	journal := "@" + profile.EmptyConfig.Digest.String()
+	same(t, "locks while the first delete held its own", []string{"raw/scratch/notes" + journal, "raw/scratch/notes@" + d1.String()}, during)
+	same(t, "locks", []string{"raw/scratch/notes" + journal, "raw/scratch/notes@" + d1.String(),
+		"raw/scratch/other" + journal, "raw/scratch/other@" + d2.String()}, locks())
 }
