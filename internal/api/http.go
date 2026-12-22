@@ -18,6 +18,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/auth/ci"
 	"github.com/lajstrom/lajstrom/internal/format"
 	"github.com/lajstrom/lajstrom/internal/index"
+	"github.com/lajstrom/lajstrom/internal/policy"
 	"github.com/lajstrom/lajstrom/internal/policy/denylist"
 	"github.com/lajstrom/lajstrom/internal/provider"
 	"github.com/lajstrom/lajstrom/internal/server"
@@ -98,6 +99,9 @@ type Options struct {
 	// MaxManifestSize is the largest manifest GET …/versions/{version}/manifest reads, in bytes
 	// (server.maxManifestSize); zero or negative means 4 MiB.
 	MaxManifestSize int64
+	// Policy decides the browsing routes of a version (docs/spec/policy.md §6.7) as the frontends'
+	// downloads are decided: serve's decider, the one of format.Deps. nil allows everything.
+	Policy *policy.Decider
 	// Rules is the service behind /api/v1/policy/rules (docs/spec/policy.md §7); nil answers
 	// them 501.
 	Rules *Rules
@@ -251,7 +255,7 @@ func New(o Options) http.Handler {
 	h := &handler{repos: o.Repos, tokens: o.Tokens, users: o.Users, bindings: o.Bindings, auth: o.Auth, reindex: o.Reindex,
 		deleter: o.Deleter, prefetcher: o.Prefetcher, journal: o.Journal, boot: o.Bootstrap, info: o.Info, log: o.Log,
 		webhooks: o.Webhooks, passwords: o.Passwords, loginLifetime: o.LoginLifetime, loginIdle: o.LoginIdle, handoffs: o.Handoffs, proofs: o.DPoP,
-		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize,
+		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy,
 		rules: o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
 		locate: o.Locate, ci: o.CIPolicies, authenticate: o.Authenticate, requireReason: o.RequireReason, secondAdmin: o.SecondAdmin,
 		approvals: o.Approvals, access: o.Access}
@@ -319,6 +323,8 @@ func (h *handler) routes() []route {
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/attachments", h.listAttachments},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/manifest", h.getManifests},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/referrers", h.listReferrers},
+		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers", h.listLayers},
+		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}", h.getLayer},
 		{"POST /api/v1/repos/{format}/{repo}/versions:delete", h.deleteVersions},
 		{"DELETE /api/v1/repos/{format}/{repo}/upstream-cache", h.purgeUpstreamCache},
 		{"POST /api/v1/repos/{format}/{repo}/prefetch", h.prefetch},
@@ -420,7 +426,9 @@ type handler struct {
 	registries RegistryReporter
 	// providers is Options.Providers; maxManifest is Options.MaxManifestSize, 4 MiB when it was
 	// not positive.
-	providers   provider.Set
+	providers provider.Set
+	// policy is Options.Policy.
+	policy      *policy.Decider
 	maxManifest int64
 	// rules, verdicter and policyKey are Options.Rules, Options.Verdicter and Options.PolicyKey.
 	rules     *Rules

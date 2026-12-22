@@ -171,7 +171,7 @@ func (c *counter) Read(p []byte) (int, error) {
 // *LimitError, after fn has seen every entry before it.
 func Walk(ctx context.Context, r io.Reader, kind Kind, size int64, lim Limits, fn func(Entry, io.Reader) error) error {
 	lim = lim.withDefaults()
-	plain, done, err := decompress(r, kind)
+	plain, done, err := Decompress(r, kind)
 	if err != nil {
 		return err
 	}
@@ -207,8 +207,9 @@ func Walk(ctx context.Context, r io.Reader, kind Kind, size int64, lim Limits, f
 	}
 }
 
-// decompress gives the uncompressed stream of a layer of kind, and what closes it.
-func decompress(r io.Reader, kind Kind) (io.Reader, func(), error) {
+// Decompress gives the uncompressed stream of a layer of kind, and what closes it: the layer as it
+// is for KindTar, ErrUnsupported for KindNone.
+func Decompress(r io.Reader, kind Kind) (io.Reader, func(), error) {
 	switch kind {
 	case KindTar:
 		return r, func() {}, nil
