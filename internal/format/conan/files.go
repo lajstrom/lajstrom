@@ -49,7 +49,9 @@ func (h *handlers) download(w http.ResponseWriter, req *http.Request, repo index
 			h.fail(w, req, err)
 			return
 		}
+		// The policy decides the download of a version's file first (docs/spec/policy.md §6.2).
 		err = format.ServeBlob(w, req, p, ociName(repo, pkg, v), f.Digest, format.ServeBlobOptions{
+			Subject:     format.VersionSubject(repo, pkg, v),
 			Decrypt:     key,
 			ContentType: "application/octet-stream", LastModified: v.CreatedAt, ManifestDigest: v.Digest,
 			Redirect: format.BlobRedirect(repo), Fail: func(w http.ResponseWriter, err error) { h.fail(w, req, err) },
