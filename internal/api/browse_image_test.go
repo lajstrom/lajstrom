@@ -1,10 +1,13 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -193,5 +196,78 @@ func TestBrowseHidden(t *testing.T) {
 	decodeJSON(t, f.do(http.MethodGet, imagePath+"multi/hidden?platform=linux/amd64", "", admin), http.StatusOK, &h)
 	if len(h.Hidden) != 3 {
 		t.Errorf("hidden of linux/amd64: %+v", h.Hidden)
+	}
+}
+
+// untar reads an archive's answer: each file by name, and whether every blob has its digest.
+func untar(t *testing.T, b []byte) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	tr := tar.NewReader(bytes.NewReader(b))
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		must(t, err)
+		data, err := io.ReadAll(tr)
+		must(t, err)
+		if _, dup := out[h.Name]; dup {
+			t.Errorf("%s twice in the archive", h.Name)
+		}
+		out[h.Name] = data
+		if rest, ok := strings.CutPrefix(h.Name, "blobs/sha256/"); ok && digest.FromBytes(data).Encoded() != rest {
+			t.Errorf("%s does not have its digest", h.Name)
+		}
+	}
+	return out
+}
+
+// TestBrowseArchive: the version whole as an OCI image layout: oci-layout, index.json naming the
+// manifest with the version as its ref name, and every blob once with its digest: an image by
+// tag.
+func TestBrowseArchive(t *testing.T) {
+	f := newImageFixture(t)
+	rr := f.do(http.MethodGet, imagePath+"1.4.0/archive", "", admin)
+	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/x-tar" ||
+		rr.Header().Get("Content-Disposition") != "attachment; filename=web-1.4.0.oci.tar" {
+		t.Fatalf("archive: %d %v", rr.Code, rr.Header())
+	}
+	files := untar(t, rr.Body.Bytes())
+	var ix ocispec.Index
+	must(t, json.Unmarshal(files["index.json"], &ix))
+	if string(files["oci-layout"]) != `{"imageLayoutVersion":"1.0.0"}` || len(ix.Manifests) != 1 || ix.Manifests[0].Digest != f.image ||
+		ix.Manifests[0].Annotations[ocispec.AnnotationRefName] != "1.4.0" {
+		t.Errorf("oci-layout %q, index.json %s", files["oci-layout"], files["index.json"])
+	}
+	for _, d := range []digest.Digest{f.image, f.layers[0].Digest, f.layers[1].Digest} {
+		if _, ok := files["blobs/sha256/"+d.Encoded()]; !ok {
+			t.Errorf("no blob %s", d)
+		}
+	}
+	if len(files) != 2+4 { // oci-layout, index.json; manifest, config, two layers
+		t.Errorf("%d files, want 6", len(files))
+	}
+
+}
+
+// TestBrowseArchiveIndex: an index without ?platform= with its manifests, with one its manifest
+// only; a variant of a pypi version, whose empty config comes from its descriptor.
+func TestBrowseArchiveIndex(t *testing.T) {
+	f := newImageFixture(t)
+	multi := untar(t, f.do(http.MethodGet, imagePath+"multi/archive", "", admin).Body.Bytes())
+	if _, ok := multi["blobs/sha256/"+f.index.Encoded()]; !ok || len(multi) != 2+5 {
+		t.Errorf("the index's archive: %d files, the index %v; want 7 with it", len(multi), ok)
+	}
+	one := untar(t, f.do(http.MethodGet, imagePath+"multi/archive?platform=linux/amd64", "", admin).Body.Bytes())
+	if _, ok := one["blobs/sha256/"+f.index.Encoded()]; ok || len(one) != 6 {
+		t.Errorf("linux/amd64's archive: %d files, the index %v; want 6 without it", len(one), ok)
+	}
+
+	g := newBrowseFixture(t, Options{})
+	sdist := untar(t, g.do(http.MethodGet, versionPath+"/archive?variant=sdist", "", admin).Body.Bytes())
+	if string(sdist["blobs/sha256/"+ocispec.DescriptorEmptyJSON.Digest.Encoded()]) != "{}" ||
+		!bytes.Equal(sdist["blobs/sha256/"+g.sdistD.Encoded()], g.sdist) || len(sdist) != 5 {
+		t.Errorf("the sdist's archive: %d files", len(sdist))
 	}
 }

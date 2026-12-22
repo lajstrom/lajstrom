@@ -346,6 +346,7 @@ func (h *handler) routes() []route {
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/tree", h.listTree},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/tree/file", h.getTreeFile},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/hidden", h.listHidden},
+		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/archive", h.getArchive},
 		{"POST /api/v1/repos/{format}/{repo}/versions:delete", h.deleteVersions},
 		{"DELETE /api/v1/repos/{format}/{repo}/upstream-cache", h.purgeUpstreamCache},
 		{"POST /api/v1/repos/{format}/{repo}/prefetch", h.prefetch},
