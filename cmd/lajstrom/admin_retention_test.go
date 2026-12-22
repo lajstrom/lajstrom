@@ -19,6 +19,7 @@ import (
 
 	"github.com/lajstrom/lajstrom/internal/api"
 	"github.com/lajstrom/lajstrom/internal/format"
+	"github.com/lajstrom/lajstrom/internal/format/maven"
 )
 
 // retentionNow is the server's clock in the tests of admin retention.
@@ -182,13 +183,22 @@ func wantRetentionApply(t *testing.T, f *fakeRetentionAPI, env map[string]string
 		b.Items[0].Package != "@acme/widgets" || b.Items[0].Version != "1.0.0" || b.Items[0].Digests[0] != "sha256:"+strings.Repeat("1", 64) {
 		t.Errorf("batch %+v", b)
 	}
+	wantKeepLastOne(t, b.KeepRules)
 	for _, want := range []string{"sent to the server as job " + b.Job, "deleted   @acme/widgets 1.0.0", "changed   @acme/widgets 0.9.0",
-		"deleted 2, changed 1, protected 0, young 0, gone 0, error 0"} {
+		"deleted 2, changed 1, protected 0, young 0, kept 0, gone 0, error 0"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--apply output %q, want %q", out, want)
 		}
 	}
 
+}
+
+// wantKeepLastOne checks the rank rules of a batch of --keep-last 1, which the server checks again.
+func wantKeepLastOne(t *testing.T, k api.KeepRules) {
+	t.Helper()
+	if k.KeepLast == nil || *k.KeepLast != 1 || k.KeepBuilds != nil || !k.KeepNewest {
+		t.Errorf("the rank rules of the batch: %+v, want keepLast 1 and keepNewest", k)
+	}
 }
 
 // wantRetentionJSON runs a dry run with --max-age, a glob and --output json against f, and
@@ -451,14 +461,14 @@ func TestRetentionMaven(t *testing.T) {
 		{"keep-last and keep-builds", retentionRules{KeepLast: n(5), KeepBuilds: n(2)}, []string{"1.1-20261008.000000-1"}},
 	} {
 		var got []string
-		for _, v := range tt.rules.decideMaven("com.example:lib-core", versions, retentionNow) {
+		for _, v := range tt.rules.decideFor(maven.Name, "com.example:lib-core", versions, retentionNow) {
 			got = append(got, v.Version)
 		}
 		if !slices.Equal(got, tt.want) {
 			t.Errorf("%s: deletes %q, want %q", tt.name, got, tt.want)
 		}
 	}
-	del := retentionRules{KeepBuilds: n(1)}.decideMaven("com.example:lib-core", versions, retentionNow)
+	del := retentionRules{KeepBuilds: n(1)}.decideFor(maven.Name, "com.example:lib-core", versions, retentionNow)
 	if len(del) == 0 || del[0].Rank != 2 || !slices.Equal(del[0].Reasons, []string{"rank 2 > keep-builds 1"}) {
 		t.Errorf("the first build deleted: %+v, want rank 2 among the builds of 1.1-SNAPSHOT, the reason keep-builds", del)
 	}

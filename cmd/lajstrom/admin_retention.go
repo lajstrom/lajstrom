@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -66,9 +65,12 @@ type retentionRules struct {
 	DeleteNewest bool     `json:"deleteNewest"`         // the newest version may go too
 
 	maxAge time.Duration
-	// keepRule names the rule KeepLast is in the reasons: keep-last, or keep-builds when decide
-	// ranks the builds of a SNAPSHOT version (decideMaven).
-	keepRule string
+}
+
+// keep returns the rank rules of the run, which the batch carries so that the server checks
+// them again against the versions each package has when it deletes (api.KeepRules).
+func (rules retentionRules) keep() api.KeepRules {
+	return api.KeepRules{KeepLast: rules.KeepLast, KeepBuilds: rules.KeepBuilds, KeepNewest: !rules.DeleteNewest}
 }
 
 // retentionVersion is a version that the rules leave, and why.
@@ -107,8 +109,9 @@ type retentionReport struct {
 // (unless --delete-newest); in a maven repo the builds of each SNAPSHOT version are ranked by
 // themselves, by --keep-builds (decideMaven). By default it is a dry run that prints the versions it would delete
 // and why; --apply sends them as batches of one job, POST …/versions:delete, with the digests it
-// read and the cut-off it decided on, and the server deletes each only if it has not changed
-// meanwhile; the text output has the results of each batch as the server answers it. SIGINT,
+// read, the cut-off it decided on and its rank rules, and the server deletes each only if it has
+// not changed meanwhile and the rules do not keep it among the versions its package has then;
+// the text output has the results of each batch as the server answers it. SIGINT,
 // SIGTERM or SIGHUP (its terminal closed) stops the run, which then prints what the server
 // answered. The server is --url or
 // LAJSTROM_URL, the credential a personal access token from --token-file, LAJSTROM_TOKEN_FILE
@@ -434,25 +437,31 @@ func (r *retention) versions(ctx context.Context, pkg string) ([]api.VersionEntr
 }
 
 // decide returns the versions of pkg, newest first as the list has them, that no rule keeps, at
-// the server's time now. Its rank is its place in the list, 1 the newest; its age is that of
-// its newest variant.
-func (rules retentionRules) decide(pkg string, versions []api.VersionEntry, now time.Time) []retentionVersion {
+// the server's time now. ranks are their ranks (api.Ranks), 1 the newest of the versions each is
+// ranked with: the rules that rank are the server's (api.KeepRules.Keeps); its age is that of its
+// newest variant.
+func (rules retentionRules) decide(pkg string, versions []api.VersionEntry, ranks []api.Rank, now time.Time) []retentionVersion {
+	keep := rules.keep()
 	var out []retentionVersion
 	for i, v := range versions {
-		rank, age := i+1, now.Sub(v.LastModified)
+		r, age := ranks[i], now.Sub(v.LastModified)
 		switch {
-		case len(v.Pointers) > 0, rank == 1 && !rules.DeleteNewest:
+		case len(v.Pointers) > 0, keep.Keeps(r) != "":
 			continue
-		case rules.KeepLast != nil && rank <= *rules.KeepLast, rules.maxAge > 0 && age < rules.maxAge:
+		case rules.maxAge > 0 && age < rules.maxAge:
 			continue
 		}
 		rv := retentionVersion{Package: pkg, Version: v.Version, PublishedAt: v.PublishedAt, LastModified: v.LastModified,
-			AgeSeconds: int64(age / time.Second), Rank: rank}
+			AgeSeconds: int64(age / time.Second), Rank: r.Rank}
 		for _, variant := range v.Variants {
 			rv.Digests = append(rv.Digests, variant.Digest)
 		}
-		if rules.KeepLast != nil {
-			rv.Reasons = append(rv.Reasons, fmt.Sprintf("rank %d > %s %d", rank, cmp.Or(rules.keepRule, "keep-last"), *rules.KeepLast))
+		limit, name := rules.KeepLast, "keep-last"
+		if r.Build {
+			limit, name = rules.KeepBuilds, "keep-builds"
+		}
+		if limit != nil {
+			rv.Reasons = append(rv.Reasons, fmt.Sprintf("rank %d > %s %d", r.Rank, name, *limit))
 		}
 		if rules.maxAge > 0 {
 			rv.Reasons = append(rv.Reasons, fmt.Sprintf("age %s > max-age %s", days(age), rules.MaxAge))
@@ -462,46 +471,50 @@ func (rules retentionRules) decide(pkg string, versions []api.VersionEntry, now 
 	return out
 }
 
-// decideFor is decide for the package pkg of a repo of the format, decideMaven in a maven repo.
+// decideFor is decide for the package pkg of a repo of the format, decideMaven in a maven repo,
+// with the ranks of api.Ranks.
 func (rules retentionRules) decideFor(format, pkg string, versions []api.VersionEntry, now time.Time) []retentionVersion {
+	ranks := api.Ranks(format, versions)
 	if format == maven.Name {
-		return rules.decideMaven(pkg, versions, now)
+		return rules.decideMaven(pkg, versions, ranks, now)
 	}
-	return rules.decide(pkg, versions, now)
+	return rules.decide(pkg, versions, ranks, now)
 }
 
 // decideMaven is decide in a maven repo, where the builds of a SNAPSHOT version
 // (1.0-20261114.101112-3 of 1.0-SNAPSHOT, docs/spec/manifest-profile.md §4.2) are not counted
-// among the versions. The releases are ranked among themselves and decided by --keep-last and
-// --max-age, only when one of them is given; the builds of each SNAPSHOT version are ranked among
-// themselves and decided by --keep-builds, the rank, and --max-age, only when --keep-builds is
-// given. The newest release, and the newest build of each SNAPSHOT version, stay unless
-// --delete-newest. So a run for releases deletes no build, and builds never push a release out
-// of --keep-last.
-func (rules retentionRules) decideMaven(pkg string, versions []api.VersionEntry, now time.Time) []retentionVersion {
-	var releases []api.VersionEntry
+// among the versions: api.Ranks ranks the releases among themselves and the builds of each
+// SNAPSHOT version among themselves. The releases are decided by --keep-last and --max-age, only
+// when one of them is given; the builds by --keep-builds, the rank, and --max-age, only when
+// --keep-builds is given. The newest release, and the newest build of each SNAPSHOT version, stay
+// unless --delete-newest. So a run for releases deletes no build, and builds never push a release
+// out of --keep-last. The releases come first, then the builds of each SNAPSHOT version.
+func (rules retentionRules) decideMaven(pkg string, versions []api.VersionEntry, ranks []api.Rank, now time.Time) []retentionVersion {
+	type group struct {
+		versions []api.VersionEntry
+		ranks    []api.Rank
+	}
+	var releases group
 	var snapshots []string
-	builds := map[string][]api.VersionEntry{}
-	for _, v := range versions {
+	builds := map[string]*group{}
+	for i, v := range versions {
 		s, ok := maven.SnapshotOf(v.Version)
-		if !ok {
-			releases = append(releases, v)
-			continue
+		g := &releases
+		if ok {
+			if builds[s] == nil {
+				snapshots, builds[s] = append(snapshots, s), &group{}
+			}
+			g = builds[s]
 		}
-		if builds[s] == nil {
-			snapshots = append(snapshots, s)
-		}
-		builds[s] = append(builds[s], v)
+		g.versions, g.ranks = append(g.versions, v), append(g.ranks, ranks[i])
 	}
 	var out []retentionVersion
 	if rules.KeepLast != nil || rules.maxAge > 0 {
-		out = rules.decide(pkg, releases, now)
+		out = rules.decide(pkg, releases.versions, releases.ranks, now)
 	}
 	if rules.KeepBuilds != nil {
-		byBuild := rules
-		byBuild.KeepLast, byBuild.keepRule = rules.KeepBuilds, "keep-builds"
 		for _, s := range snapshots {
-			out = append(out, byBuild.decide(pkg, builds[s], now)...)
+			out = append(out, rules.decide(pkg, builds[s].versions, builds[s].ranks, now)...)
 		}
 	}
 	return out
@@ -516,7 +529,7 @@ func days(d time.Duration) string {
 }
 
 // apply sends the versions of rep to the server as batches of its job (retentionBatches), with
-// the cut-off, keeps what the server did with each, and prints the results of each batch as
+// the cut-off and the rank rules (retentionRules.keep), keeps what the server did with each, and prints the results of each batch as
 // they arrive (printResults). A batch's request may take the client's itemTimeout for each of
 // its versions. An error stops the run at its batch: the server may have deleted versions of
 // it, and is sent none of the batches after it.
@@ -527,7 +540,7 @@ func (r *retention) apply(ctx context.Context, rep *retentionReport) error {
 	}
 	sent := 0
 	for _, batch := range retentionBatches(items) {
-		req := api.BatchDeleteRequest{Cutoff: rep.Cutoff.UTC().Format(time.RFC3339), Job: rep.Job, Items: batch}
+		req := api.BatchDeleteRequest{Cutoff: rep.Cutoff.UTC().Format(time.RFC3339), Job: rep.Job, Items: batch, KeepRules: r.rules.keep()}
 		var res api.BatchDeleteResult
 		timeout := time.Duration(len(batch)) * r.client.itemTimeout
 		if err := r.client.do(ctx, timeout, http.MethodPost, r.repoPath()+"/versions:delete", req, &res); err != nil {
@@ -620,7 +633,7 @@ func (r *retention) printTail(rep retentionReport) error {
 	for _, res := range rep.Results {
 		counts[res.Status]++
 	}
-	_, err := fmt.Fprintf(r.out, "deleted %d, changed %d, protected %d, young %d, gone %d, error %d\n", counts["deleted"],
-		counts["changed"], counts["protected"], counts["young"], counts["gone"], counts["error"])
+	_, err := fmt.Fprintf(r.out, "deleted %d, changed %d, protected %d, young %d, kept %d, gone %d, error %d\n", counts["deleted"],
+		counts["changed"], counts["protected"], counts["young"], counts["kept"], counts["gone"], counts["error"])
 	return err
 }

@@ -101,10 +101,12 @@ func (h *handler) versionOf(ctx context.Context, repo *index.Repo, name, version
 }
 
 // conditions are the conditions of a delete of a version (format.Condition): the digests the
-// client read (nil: none), its cut-off (zero: none) and whether pointers are overruled.
+// client read (nil: none), its cut-off (zero: none), the rank rules of a batch (none: no rank)
+// and whether pointers are overruled.
 type conditions struct {
 	digests []digest.Digest
 	since   time.Time
+	keep    KeepRules
 	force   bool
 }
 
@@ -155,10 +157,11 @@ func parseIfMatch(v string) ([]digest.Digest, error) {
 
 // check checks c against the variants of a version before any is deleted: a *format.RefusedError
 // when the variants do not have exactly the digests the client read (changed), one was
-// published after the cut-off (young), or, unforced, a pointer names the version (protected).
-// Ingest checks each variant again under its locks.
+// published after the cut-off (young), a rank rule keeps it among the package's versions
+// (kept), or, unforced, a pointer names the version (protected). Ingest checks each variant
+// again under its locks.
 func (c conditions) check(ctx context.Context, rd index.Reader, repo *index.Repo, pkg *index.Package, versions []index.Version) error {
-	subject := fmt.Sprintf("version %s of %q in %s/%s", versions[0].Version, pkg.Name, repo.Format, repo.Name)
+	subject := subjectOf(repo, pkg, versions[0].Version)
 	now := make([]digest.Digest, len(versions))
 	var last time.Time
 	for i, v := range versions {
@@ -173,6 +176,15 @@ func (c conditions) check(ctx context.Context, rd index.Reader, repo *index.Repo
 	if !c.since.IsZero() && last.Truncate(time.Second).After(c.since) {
 		return &format.RefusedError{Reason: format.RefusedYoung, Subject: subject, PublishedAt: last}
 	}
+	if c.keep.given() {
+		rows, err := rd.ListVersions(ctx, pkg.ID)
+		if err != nil {
+			return fmt.Errorf("api: versions of %q in %s/%s: %w", pkg.Name, repo.Format, repo.Name, err)
+		}
+		if err := c.keep.kept(repo.Format, subject, versions, rows); err != nil {
+			return err
+		}
+	}
 	if c.force {
 		return nil
 	}
@@ -184,6 +196,11 @@ func (c conditions) check(ctx context.Context, rd index.Reader, repo *index.Repo
 		return &format.RefusedError{Reason: format.RefusedProtected, Subject: subject, Pointers: p}
 	}
 	return nil
+}
+
+// subjectOf names a version of pkg in a refusal: `version 1.0 of "requests" in pypi/libs`.
+func subjectOf(repo *index.Repo, pkg *index.Package, version string) string {
+	return fmt.Sprintf("version %s of %q in %s/%s", version, pkg.Name, repo.Format, repo.Name)
 }
 
 // sameDigests reports whether a and b hold the same digests, in any order.
@@ -200,9 +217,10 @@ func sameDigests(a, b []digest.Digest) bool {
 func (h *handler) deleteEach(r *http.Request, repo *index.Repo, pkg *index.Package, versions []index.Version, c conditions, job string) error {
 	ctx := r.Context()
 	var deleted []string
+	rank := c.keep.rank(repo.Format, subjectOf(repo, pkg, versions[0].Version), versions)
 	for _, v := range versions {
 		del := format.Deletion{Path: index.ManifestPath(*pkg, v), Reference: v.Digest.String(), ClientIP: clientIP(r), Job: job,
-			Condition: &format.Condition{Version: v.Version, Variant: v.Variant, UnmodifiedSince: c.since, Force: c.force}}
+			Condition: &format.Condition{Version: v.Version, Variant: v.Variant, UnmodifiedSince: c.since, Rank: rank, Force: c.force}}
 		if _, err := h.deleter.Delete(ctx, *repo, del, auth.PrincipalFrom(ctx)); err != nil {
 			return format.Partial(versionDeleteError(repo, pkg, v, err), deleted)
 		}

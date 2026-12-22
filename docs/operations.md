@@ -2356,14 +2356,19 @@ keeps every SBOM a report it keeps names and deletes it after the last report th
 
 **Dry run first.** Without `--apply` the job prints the versions it would delete and why, the
 rule, the age and the rank, and changes nothing; `--output json` prints the same as one JSON
-document. With `--apply` it sends them in batches of one job, with the digests it read and
-the cut-off it decided on (now less `--max-age`, else now), and prints what the server did with
+document. With `--apply` it sends them in batches of one job, with the digests it read, the
+cut-off it decided on (now less `--max-age`, else now) and its rank rules (`--keep-last`,
+`--keep-builds`, and the newest unless `--delete-newest`), and prints what the server did with
 each as the answer to its batch arrives: `deleted`, or `changed` (published again, or a variant
-added, since the list), `protected` (a dist-tag moved onto it), `young`, `gone`, `error`. The
-server checks each version under the lock that a publish of its tag and a move of a dist-tag
-take, so a version that changed after the list is reported, never deleted
-([guarantees.md](spec/guarantees.md), INV-42). A run that races a publish deletes fewer
-versions, never more; the next run picks up the rest.
+added, since the list), `protected` (a dist-tag moved onto it), `young`, `kept` (a version newer
+than it was deleted since the list, and the rules keep it now), `gone`, `error`. The server
+checks each version under the locks that a publish of its tag, a move of a dist-tag and every
+delete of a version of its package take, so a version that changed after the list, or that the
+rules keep among the versions its package has when it is deleted, is reported, never deleted
+([guarantees.md](spec/guarantees.md), INV-42). A run that races a publish or another delete
+deletes fewer versions, never more; the next run picks up the rest. The job of a release sends
+the rank rules, which a server of an earlier release refuses (`400` naming `keepLast` or
+`keepNewest`): run the job with the server's image.
 
 A batch is at most 10 versions, fewer when their digests take more than 48 KiB of the request's
 64 KiB. The server deletes a batch's versions one after another, with about 7 registry
