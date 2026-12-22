@@ -114,6 +114,12 @@ type Options struct {
 	// BrowseMemory is browse.memory: the replica's memory for the tables of contents of encrypted
 	// repos' layers; zero means config.DefaultBrowseMemory.
 	BrowseMemory int64
+	// BrowseSyncSize is browse.syncSize: a layer larger than this without a table of contents is
+	// indexed in the background, the request answered 202; zero means config.DefaultBrowseSyncSize.
+	BrowseSyncSize int64
+	// builds are the passes in the background, for the tests of the package; nil makes them of
+	// BrowsePasses.
+	builds *tocBuilds
 	// Encryption opens the data keys of encrypted repos, the one of format.Deps: the browsing
 	// routes read their layers decrypted. nil, a server without the master key, answers them 501.
 	Encryption format.Encryption
@@ -275,12 +281,16 @@ func New(o Options) http.Handler {
 		webhooks: o.Webhooks, passwords: o.Passwords, loginLifetime: o.LoginLifetime, loginIdle: o.LoginIdle, handoffs: o.Handoffs, proofs: o.DPoP,
 		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy, browse: o.BrowseLimits,
 		encryption: o.Encryption, tocs: newTOCMemory(cmp.Or(o.BrowseMemory, config.DefaultBrowseMemory)),
+		syncSize: cmp.Or(o.BrowseSyncSize, config.DefaultBrowseSyncSize), builds: o.builds,
 		passes: o.passes,
 		rules:  o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
 		locate: o.Locate, ci: o.CIPolicies, authenticate: o.Authenticate, requireReason: o.RequireReason, secondAdmin: o.SecondAdmin,
 		approvals: o.Approvals, access: o.Access}
 	if h.passes == nil {
 		h.passes = &passLimit{max: cmp.Or(o.BrowsePasses, config.DefaultBrowsePasses), by: map[string]bool{}}
+	}
+	if h.builds == nil {
+		h.builds = newTOCBuilds(cmp.Or(o.BrowsePasses, config.DefaultBrowsePasses), h.log)
 	}
 	if h.loginLifetime <= 0 {
 		h.loginLifetime = DefaultLoginLifetime
@@ -464,8 +474,11 @@ type handler struct {
 	passes *passLimit
 	// encryption is Options.Encryption; tocs the tables of contents of encrypted layers, in
 	// Options.BrowseMemory.
-	encryption  format.Encryption
-	tocs        *tocMemory
+	encryption format.Encryption
+	tocs       *tocMemory
+	// syncSize is Options.BrowseSyncSize; builds the passes over larger layers in the background.
+	syncSize    int64
+	builds      *tocBuilds
 	maxManifest int64
 	// rules, verdicter and policyKey are Options.Rules, Options.Verdicter and Options.PolicyKey.
 	rules     *Rules

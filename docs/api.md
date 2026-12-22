@@ -922,7 +922,10 @@ curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sh
 - **The first listing of a layer** reads it once and keeps its table of contents
   ([index-schema.md](spec/index-schema.md), `layer_tocs`); the next ones, and the files, read
   that. A layer over `browse.syncSize` is indexed in the background: `202` with
-  `{"state": "building"}` and `Retry-After`, until it is done. More passes than a replica runs
+  `{"state": "building"}` and `Retry-After`, until it is done. A replica runs `browse.passes`
+  such passes at once, and a layer beyond them starts at a later request; the merged view starts
+  every layer it lacks at once. A pass that fails is the answer for its layer for a minute, then
+  the next request tries again. More passes than a replica runs
   (`browse.passes`) are `429 UNAVAILABLE` with `Retry-After`.
 - **An encrypted repo's layers** are read decrypted, with the key of their row of `blob_map`,
   and served as their plaintext; a listing that reads a layer to its end checks its HMAC and

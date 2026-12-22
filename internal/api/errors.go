@@ -93,6 +93,9 @@ const basicChallenge = `Basic realm="lajstrom"`
 // does not answer, Retry-After (format.SetRetryAfter). A 412 of If-Match (*PreconditionError)
 // answers its own message, whatever wraps it, and the row's ETag now.
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if h.writeBuilding(w, r, err) {
+		return
+	}
 	var stepUp *auth.StepUpError
 	if errors.As(err, &stepUp) {
 		h.askForMore(w, r, stepUp, err)

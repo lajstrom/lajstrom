@@ -58,13 +58,16 @@ const vaultPath = "/api/v1/repos/pypi/vault/packages/secrets/versions/1.0"
 
 // newCryptFixture makes the fixture, the API with the keys or as a server without the master key,
 // and the plain tar's ciphertext changed when tamper.
-func newCryptFixture(t *testing.T, withKeys, tamper bool) *cryptFixture {
+func newCryptFixture(t *testing.T, withKeys, tamper bool, opts ...func(*Options)) *cryptFixture {
 	t.Helper()
 	ctx := context.Background()
 	f := &cryptFixture{fake: &providertest.Fake{RegistryName: "local"}, keys: keyring{}}
 	o := Options{Providers: provider.Map{"local": f.fake}}
 	if withKeys {
 		o.Encryption = f.keys
+	}
+	for _, opt := range opts {
+		opt(&o)
 	}
 	f.fixture = newFixture(t, o)
 	repo := f.create(t, "pypi", "vault")
