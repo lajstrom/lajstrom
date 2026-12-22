@@ -2,11 +2,13 @@ package api
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -27,8 +29,9 @@ import (
 )
 
 // browseFixture is the API over a fresh index and a Fake registry "local" with pypi/libs
-// requests 2.0 in two variants: the sdist, a tar+gzip layer with three files, and a wheel, a
-// layer it does not read as an archive.
+// requests 2.0 in three variants: the sdist, a tar+gzip layer with three files; a wheel, a zip
+// layer; and a second wheel whose layer's type does not say zip (py2-none-any), told by its first
+// bytes. The empty config is pushed too: a blob Lajstrom does not read as an archive.
 type browseFixture struct {
 	*fixture
 	fake      *providertest.Fake
@@ -36,6 +39,7 @@ type browseFixture struct {
 	sdist     []byte // its layer: the tar gzipped
 	sdistD    digest.Digest
 	wheelD    digest.Digest
+	wheel2D   digest.Digest
 	manifestD digest.Digest // the sdist variant's manifest
 }
 
@@ -56,6 +60,45 @@ var sdistEntries = []tarEntry{
 	{h: tar.Header{Name: "requests-2.0/hard", Typeflag: tar.TypeLink, Linkname: "requests-2.0/setup.py"}},
 	{h: tar.Header{Name: "requests-2.0/PKG-INFO"}, data: "Name: requests\nVersion: 2.0\n"},
 	{h: tar.Header{Name: "../escape"}, data: "x"},
+}
+
+// wheelEntries are the wheel's: a directory, files deflated and stored, and one compressed with
+// LZMA (14), which Lajstrom lists and does not read.
+var wheelEntries = []struct {
+	name   string
+	method uint16
+	data   string
+}{
+	{"requests/", zip.Store, ""},
+	{"requests/__init__.py", zip.Deflate, "__version__ = '2.0'\n"},
+	{"requests-2.0.dist-info/METADATA", zip.Store, "Name: requests\nVersion: 2.0\n"},
+	{"requests/table.lzma", 14, "not lzma"},
+}
+
+func zipOfEntries(t *testing.T, entries []struct {
+	name   string
+	method uint16
+	data   string
+}) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for _, e := range entries {
+		h := &zip.FileHeader{Name: e.name, Method: e.method}
+		var dst io.Writer
+		var err error
+		if e.method == 14 {
+			h.CRC32, h.CompressedSize64, h.UncompressedSize64 = crc32.ChecksumIEEE([]byte(e.data)), uint64(len(e.data)), uint64(len(e.data))
+			dst, err = w.CreateRaw(h)
+		} else {
+			dst, err = w.CreateHeader(h)
+		}
+		must(t, err)
+		_, err = io.WriteString(dst, e.data)
+		must(t, err)
+	}
+	must(t, w.Close())
+	return b.Bytes()
 }
 
 // tarHeader is the header of a file entry named name, the rest filled by tarOfEntries.
@@ -101,12 +144,14 @@ func newBrowseFixture(t *testing.T, o Options) *browseFixture {
 	}
 	sdist := blob(f.sdist, "application/vnd.lajstrom.pypi.sdist.v1.tar+gzip")
 	sdist.Annotations = map[string]string{ocispec.AnnotationTitle: "requests-2.0.tar.gz"}
-	wheel := blob([]byte("PK\x03\x04 not really"), "application/vnd.lajstrom.pypi.wheel.v1+zip")
+	wheel := blob(zipOfEntries(t, wheelEntries), "application/vnd.lajstrom.pypi.wheel.v1+zip")
 	wheel.Annotations = map[string]string{ocispec.AnnotationTitle: "requests-2.0-py3-none-any.whl"}
-	f.sdistD, f.wheelD = sdist.Digest, wheel.Digest
+	wheel2 := blob(zipOfEntries(t, wheelEntries[:2]), "application/vnd.lajstrom.raw.file.v1")
+	blob([]byte("{}"), ocispec.MediaTypeEmptyJSON)
+	f.sdistD, f.wheelD, f.wheel2D = sdist.Digest, wheel.Digest, wheel2.Digest
 	pkg := index.Package{RepoID: repo.ID, Name: "requests", NameOCI: "requests"}
 	must(t, f.st.UpsertPackage(ctx, &pkg))
-	for variant, layer := range map[string]ocispec.Descriptor{"sdist": sdist, "py3-none-any": wheel} {
+	for variant, layer := range map[string]ocispec.Descriptor{"sdist": sdist, "py3-none-any": wheel, "py2-none-any": wheel2} {
 		m := ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
 			ArtifactType: "application/vnd.lajstrom.pypi.v1", Config: ocispec.DescriptorEmptyJSON, Layers: []ocispec.Descriptor{layer},
 			Annotations: map[string]string{"lajstrom.version": "2.0", "lajstrom.variant": variant}}
@@ -139,8 +184,8 @@ func TestListLayers(t *testing.T) {
 			"size": `+strconv.Itoa(len(f.sdist))+`, "title": "requests-2.0.tar.gz", "archive": "tar+gzip"}]}`)
 	rr = f.do(http.MethodGet, versionPath+"/layers?variant=py3-none-any", "", admin)
 	decodeJSON(t, rr, http.StatusOK, &got)
-	if l := got.(map[string]any)["layers"].([]any)[0].(map[string]any); l["archive"] != nil {
-		t.Errorf("the wheel's layer: archive %v, want null", l["archive"])
+	if l := got.(map[string]any)["layers"].([]any)[0].(map[string]any); l["archive"] != "zip" {
+		t.Errorf("the wheel's layer: archive %v, want zip", l["archive"])
 	}
 	wantError(t, f.do(http.MethodGet, versionPath+"/layers", "", admin), http.StatusBadRequest, codeInvalid)
 	wantError(t, f.do(http.MethodGet, versionPath+"/layers?variant=none", "", admin), http.StatusNotFound, codeNotFound)
@@ -266,7 +311,8 @@ func TestBrowseNames(t *testing.T) {
 	raw := func(title string) ocispec.Descriptor {
 		return ocispec.Descriptor{MediaType: "application/vnd.lajstrom.raw.file.v1", Annotations: map[string]string{ocispec.AnnotationTitle: title}}
 	}
-	for title, want := range map[string]string{"dist/app.TGZ": "tar+gzip", "x.tar.zst": "tar+zstd", "x.tar": "tar", "x.zip": ""} {
+	for title, want := range map[string]string{"dist/app.TGZ": "tar+gzip", "x.tar.zst": "tar+zstd", "x.tar": "tar", "x.zip": "zip",
+		"lib/guava-33.jar": "zip", "app.WAR": "zip", "x.nupkg": "zip", "x.whl": "zip", "x.vsix": "zip", "x.rpm": "", "x.jar.sha1": ""} {
 		if got := kindOf(raw(title), nil); string(got) != want {
 			t.Errorf("kindOf(raw %q) = %q, want %q", title, got, want)
 		}
@@ -313,8 +359,8 @@ func TestListEntriesPages(t *testing.T) {
 		t.Errorf("pages of 3: %d entries, want %d in order", len(got), len(sdistEntries))
 	}
 	wantError(t, f.do(http.MethodGet, base+"&cursor=bm9wZQ", "", admin), http.StatusBadRequest, codeInvalid)
-	wantError(t, f.do(http.MethodGet, versionPath+"/layers/"+f.wheelD.String()+"/entries?variant=py3-none-any", "", admin),
-		http.StatusConflict, codeConflict)
+	wantError(t, f.do(http.MethodGet, versionPath+"/layers/"+ocispec.DescriptorEmptyJSON.Digest.String()+"/entries?variant=sdist", "", admin),
+		http.StatusConflict, codeConflict, "not an archive")
 
 	g := newBrowseFixture(t, Options{BrowseLimits: archive.Limits{MaxEntries: 4}})
 	var cut EntryList
@@ -411,5 +457,106 @@ func TestTOCRoundTrip(t *testing.T) {
 	must(t, err)
 	if len(out) != 2 || out[0] != in[0] || out[1] != in[1] {
 		t.Errorf("decodeTOC(encodeTOC(x)) = %+v, want %+v", out, in)
+	}
+}
+
+// TestZipLayer (#1446): a zip layer lists by its central directory, read with ranges of the blob
+// and never whole, the data of no entry read.
+func TestZipLayer(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	base := versionPath + "/layers/" + f.wheelD.String()
+	before := len(f.fake.OpenBlobs())
+	var all EntryList
+	decodeJSON(t, f.do(http.MethodGet, base+"/entries?variant=py3-none-any", "", admin), http.StatusOK, &all)
+	if len(all.Entries) != len(wheelEntries) || all.Truncated != "" {
+		t.Fatalf("entries: %+v", all)
+	}
+	for i, e := range all.Entries {
+		w := wheelEntries[i]
+		typ := "file"
+		if strings.HasSuffix(w.name, "/") {
+			typ = "dir"
+		}
+		if e.Index != i || e.Path != w.name || e.Type != typ || e.Size != int64(len(w.data)) {
+			t.Errorf("entry %d: %+v, want %s", i, e, w.name)
+		}
+	}
+	reads := f.fake.OpenBlobs()[before:]
+	if len(reads) != 2 || reads[0].Range == "" || reads[1].Range == "" {
+		t.Errorf("the listing read the blob %d times, want 2 ranges (its end, its directory): %+v", len(reads), reads)
+	}
+}
+
+// TestZipLayerFiles: an entry's bytes are served decompressed; one compressed with a method
+// Lajstrom does not read is 409 before any byte; a zip told by its first bytes lists and serves
+// the same; a zip is not decompressed whole.
+func TestZipLayerFiles(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	base := versionPath + "/layers/" + f.wheelD.String()
+	for _, tc := range []struct{ query, body, entry, name string }{
+		{"path=requests/__init__.py", "__version__ = '2.0'\n", "1", "__init__.py"},
+		{"entry=2", "Name: requests\nVersion: 2.0\n", "2", "METADATA"},
+	} {
+		rr := f.do(http.MethodGet, base+"/file?variant=py3-none-any&"+tc.query, "", admin)
+		if rr.Code != http.StatusOK || rr.Body.String() != tc.body {
+			t.Errorf("%s: %d %q, want 200 %q", tc.query, rr.Code, rr.Body, tc.body)
+			continue
+		}
+		if hdr := rr.Header(); hdr.Get("Lajstrom-Entry") != tc.entry || hdr.Get("Content-Disposition") != "attachment; filename="+tc.name ||
+			hdr.Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+			t.Errorf("%s: headers %v", tc.query, hdr)
+		}
+	}
+	wantError(t, f.do(http.MethodGet, base+"/file?variant=py3-none-any&path=requests/table.lzma", "", admin),
+		http.StatusConflict, codeConflict, "compression method 14")
+	wantError(t, f.do(http.MethodGet, base+"/file?variant=py3-none-any&entry=0", "", admin), http.StatusConflict, codeConflict, "is a dir")
+	wantError(t, f.do(http.MethodGet, base+"?variant=py3-none-any&decompress=true", "", admin), http.StatusConflict, codeConflict,
+		"not a compressed tar")
+
+	var told EntryList
+	decodeJSON(t, f.do(http.MethodGet, versionPath+"/layers/"+f.wheel2D.String()+"/entries?variant=py2-none-any", "", admin), http.StatusOK, &told)
+	if len(told.Entries) != 2 || told.Entries[1].Path != "requests/__init__.py" {
+		t.Errorf("a zip by its first bytes: %+v", told)
+	}
+	rr := f.do(http.MethodGet, versionPath+"/layers/"+f.wheel2D.String()+"/file?variant=py2-none-any&entry=1", "", admin)
+	if rr.Code != http.StatusOK || rr.Body.String() != "__version__ = '2.0'\n" {
+		t.Errorf("a file of a zip by its first bytes: %d %q", rr.Code, rr.Body)
+	}
+}
+
+// wholeBlobs is a registry that answers a range with the whole blob, 200, as one whose vendor
+// fails ranges is asked.
+type wholeBlobs struct{ *providertest.Fake }
+
+func (w wholeBlobs) OpenBlob(ctx context.Context, name string, d digest.Digest, _ string, redirect bool) (provider.Blob, error) {
+	return w.Fake.OpenBlob(ctx, name, d, "", redirect)
+}
+
+// TestZipLayerWholeBlobs: on a registry that answers ranges whole, a zip layer lists and serves
+// the same bytes, each read skipping what is before its range.
+func TestZipLayerWholeBlobs(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	b := &browsed{prov: wholeBlobs{f.fake}, name: "pypi/libs/requests"}
+	z := zipOfEntries(t, wheelEntries)
+	at := &blobAt{ctx: context.Background(), b: b, d: ocispec.Descriptor{Digest: f.wheelD, Size: int64(len(z))}}
+	p := make([]byte, 10)
+	if n, err := at.ReadAt(p, 5); n != 10 || err != nil || !bytes.Equal(p, z[5:15]) {
+		t.Fatalf("ReadAt(10 at 5): %d %q %v, want %q", n, p, err, z[5:15])
+	}
+	if n, err := at.ReadAt(p, int64(len(z))-4); n != 4 || !errors.Is(err, io.EOF) || !bytes.Equal(p[:4], z[len(z)-4:]) {
+		t.Fatalf("ReadAt past the end: %d %v", n, err)
+	}
+	var got []string
+	err := archive.WalkZip(context.Background(), at, int64(len(z)), archive.Limits{}, func(e archive.Entry, data io.Reader) error {
+		bs, err := io.ReadAll(data)
+		if e.Path == "requests/table.lzma" {
+			return nil
+		}
+		got = append(got, e.Path+"="+string(bs))
+		return err
+	})
+	if want := "requests/= requests/__init__.py=__version__ = '2.0'\n requests-2.0.dist-info/METADATA=Name: requests\nVersion: 2.0\n"; err != nil ||
+		strings.Join(got, " ") != want {
+		t.Errorf("walk: %q, %v; want %q", strings.Join(got, " "), err, want)
 	}
 }

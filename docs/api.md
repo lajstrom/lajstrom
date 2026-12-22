@@ -71,7 +71,7 @@ Every error is answered with one envelope:
 | 403 | `FORBIDDEN` | the caller lacks the action, by its bindings or by the scopes of its token, or the admin role for a system resource: creating a repo, users, bindings, the audit log, every token, the registries; or the registry refused a write for a limit or a quota of its own (a prefetch into a full Harbor project), which the message names ([operations.md](operations.md#a-registrys-limits-and-quotas)); or the password is right and its user must change it first ([Change at first use](auth.md#password-rules-your-own-password-change-at-first-use)); or, under `auth.admin.requireMFA`, an admin whose credential is not a web UI's sign-in through OIDC, the message naming the setting and the kind of the credential ([auth.md](auth.md#administrative-access-with-a-second-factor)) |
 | 404 | `NOT_FOUND` | no such repo, user, token or endpoint |
 | 408 | `INVALID` | the body stopped: no byte came within `server.stallTimeout` ([configuration.md](configuration.md#server)); the message is fixed, and the connection is closed |
-| 409 | `CONFLICT` | the repo exists, has versions and the delete is not forced, or is a member of a group; a live user has the name; a live token of the owner has the name; the binding exists; the change would leave no enabled user with an admin binding; a reindex that overlaps runs; a pointer names the version to delete, or the registry refuses to delete its manifest alone; a file to browse that is a symlink, a directory or a device ([Browse a version](#browse-a-version-its-layers-and-the-files-in-them)) |
+| 409 | `CONFLICT` | the repo exists, has versions and the delete is not forced, or is a member of a group; a live user has the name; a live token of the owner has the name; the binding exists; the change would leave no enabled user with an admin binding; a reindex that overlaps runs; a pointer names the version to delete, or the registry refuses to delete its manifest alone; a file to browse that is a symlink, a directory, a device, or a zip entry encrypted or compressed with a method Lajstrom does not read ([Browse a version](#browse-a-version-its-layers-and-the-files-in-them)) |
 | 412 | `CONFLICT` | a conditional delete found the version changed since the client read it, or published after the cut-off; nothing was deleted. Or `If-Match` names no revision the repo, user, webhook or CI trust policy has ([Revisions](#revisions)): the answer's `ETag` is its revision now, and nothing changed |
 | 413 | `INVALID` | the body is larger than 64 KiB |
 | 422 | `INVALID` | a file to browse lies past a limit of `browse` ([configuration.md](configuration.md#browse)) that the pass over its layer reached; the message names the key |
@@ -909,6 +909,13 @@ curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sh
   apart by `?entry=`. A symlink, a directory or a device is `409 CONFLICT` naming its type and
   target: links are never followed. A hardlink serves its target, from the same layer, or from
   the merged view in `…/tree/file`.
+- **A zip layer** (a wheel, a jar, a `.nupkg`; by its media type, the extension of its title or
+  its first bytes) is read by its central directory, with ranged reads of the blob: a listing
+  reads the zip's end and its directory, never the files in it, and its entries come in the
+  directory's order. An entry stored, or compressed with deflate, bzip2 or zstd, is served
+  decompressed and checked against its CRC-32; one encrypted or compressed otherwise is listed,
+  and its file is `409 CONFLICT` naming the method. A zip has no tar inside: `?decompress=true`
+  is `409`.
 - **Pages** are `?limit=` and `?cursor=` as everywhere. A listing that reaches a `browse` limit
   of [configuration.md](configuration.md#browse) has `"truncated": "<key>"` and no `next`; a
   file past one is `422 INVALID` naming it.
