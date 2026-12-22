@@ -16,7 +16,8 @@ type Browse struct {
 	MaxHeader int64 `yaml:"maxHeader"`
 	// Passes is how many passes over layers a replica runs at once; one principal runs one.
 	Passes int `yaml:"passes"`
-	// SyncSize, Memory and TOCTTL are read by the tables of contents of a later step of #1446.
+	// SyncSize is read by the tables of contents of a later step of #1446; Memory holds the tables
+	// of contents of encrypted repos' layers, TOCTTL bounds layer_tocs.
 	SyncSize int64         `yaml:"syncSize"`
 	Memory   int64         `yaml:"memory"`
 	TOCTTL   time.Duration `yaml:"tocTTL"`
@@ -24,6 +25,9 @@ type Browse struct {
 
 // DefaultBrowsePasses is browse.passes when the file leaves it out.
 const DefaultBrowsePasses = 2
+
+// DefaultBrowseMemory is browse.memory when the file leaves it out: 256 MiB.
+const DefaultBrowseMemory = 256 << 20
 
 func (b Browse) validate(p *problems) {
 	for key, v := range map[string]int64{"maxUnpacked": b.MaxUnpacked, "maxRatio": b.MaxRatio, "maxEntries": int64(b.MaxEntries),

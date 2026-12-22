@@ -111,6 +111,12 @@ type Options struct {
 	// BrowsePasses is browse.passes: the passes over layers at once on the replica, one per
 	// principal; zero means config.DefaultBrowsePasses.
 	BrowsePasses int
+	// BrowseMemory is browse.memory: the replica's memory for the tables of contents of encrypted
+	// repos' layers; zero means config.DefaultBrowseMemory.
+	BrowseMemory int64
+	// Encryption opens the data keys of encrypted repos, the one of format.Deps: the browsing
+	// routes read their layers decrypted. nil, a server without the master key, answers them 501.
+	Encryption format.Encryption
 	// passes is the limiter of the passes to use, for the tests of the package; nil makes one of
 	// BrowsePasses.
 	passes *passLimit
@@ -268,6 +274,7 @@ func New(o Options) http.Handler {
 		deleter: o.Deleter, prefetcher: o.Prefetcher, journal: o.Journal, boot: o.Bootstrap, info: o.Info, log: o.Log,
 		webhooks: o.Webhooks, passwords: o.Passwords, loginLifetime: o.LoginLifetime, loginIdle: o.LoginIdle, handoffs: o.Handoffs, proofs: o.DPoP,
 		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy, browse: o.BrowseLimits,
+		encryption: o.Encryption, tocs: newTOCMemory(cmp.Or(o.BrowseMemory, config.DefaultBrowseMemory)),
 		passes: o.passes,
 		rules:  o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
 		locate: o.Locate, ci: o.CIPolicies, authenticate: o.Authenticate, requireReason: o.RequireReason, secondAdmin: o.SecondAdmin,
@@ -454,7 +461,11 @@ type handler struct {
 	// browse is Options.BrowseLimits.
 	browse archive.Limits
 	// passes is the bound of Options.BrowsePasses.
-	passes      *passLimit
+	passes *passLimit
+	// encryption is Options.Encryption; tocs the tables of contents of encrypted layers, in
+	// Options.BrowseMemory.
+	encryption  format.Encryption
+	tocs        *tocMemory
 	maxManifest int64
 	// rules, verdicter and policyKey are Options.Rules, Options.Verdicter and Options.PolicyKey.
 	rules     *Rules

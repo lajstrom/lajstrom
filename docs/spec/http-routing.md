@@ -926,7 +926,9 @@ the routes under `…/versions/<version>` read the version's manifest as `…/ma
 (`?variant=`; an image index takes `?platform=<os>/<arch>[/<variant>]`, and without it `…/layers`
 lists the index's manifests and the other routes are `400` naming the platforms), and its layers
 through `format.ServeBlob`, so an encrypted repo's are decrypted and the verdict of policy.md
-§6.7 is decided first. In an `oci` repo `<name>` is the repository path below the repo, one
+§6.7 is decided first. An encrypted layer is read with the key of its row of `blob_map`; its
+table of contents is kept in the replica's memory only (`browse.memory`), and a server without
+the master key answers it `501`. In an `oci` repo `<name>` is the repository path below the repo, one
 segment with `/` as `%2F`, and `<version>` a tag or a digest. A layer is read as an archive when
 its media type ends in `tar`, `tar+gzip`, `tar+zstd` or `+zip` (or is `application/zip` or
 `application/java-archive`), or the extension of its title does (`.tar`, `.tar.gz`, `.tgz`,

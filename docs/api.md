@@ -924,6 +924,12 @@ curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sh
   that. A layer over `browse.syncSize` is indexed in the background: `202` with
   `{"state": "building"}` and `Retry-After`, until it is done. More passes than a replica runs
   (`browse.passes`) are `429 UNAVAILABLE` with `Retry-After`.
+- **An encrypted repo's layers** are read decrypted, with the key of their row of `blob_map`,
+  and served as their plaintext; a listing that reads a layer to its end checks its HMAC and
+  digest, as a download does. Their tables of contents stay in the replica's memory
+  (`browse.memory`, least recently used out first) and never go into `layer_tocs`. A server
+  without the master key answers them `501`, and lists them with `archive: null`. `…/archive`
+  of an encrypted repo is `501` for now.
 - **What is not read as an archive:** nested archives (a jar inside a layer, the `data.tar` of a
   `.deb`), `ar` and `cpio`. Their layers are listed with `archive: null` and served whole.
 
