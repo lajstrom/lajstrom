@@ -32,8 +32,9 @@ const (
 )
 
 // KindOf says how a layer of mediaType is read, from its media type, else from its first bytes:
-// the gzip and zstd magic numbers, a tar header's "ustar" at offset 257. The `+encrypted` of an
-// encrypted layer's type is the cipher's, not the plaintext's, and is ignored.
+// the gzip and zstd magic numbers, a tar header's "ustar" at offset 257, a zip's first local
+// header or its end record (an empty zip). The `+encrypted` of an encrypted layer's type is the
+// cipher's, not the plaintext's, and is ignored.
 func KindOf(mediaType string, head []byte) Kind {
 	mt := strings.TrimSuffix(mediaType, "+encrypted")
 	switch {
@@ -43,6 +44,8 @@ func KindOf(mediaType string, head []byte) Kind {
 		return KindTarZstd
 	case strings.HasSuffix(mt, ".tar"), strings.HasSuffix(mt, "+tar"), mt == "application/x-tar":
 		return KindTar
+	case strings.HasSuffix(mt, "+zip"), strings.HasSuffix(mt, ".zip"), mt == "application/zip", mt == "application/java-archive":
+		return KindZip
 	}
 	switch {
 	case bytes.HasPrefix(head, []byte{0x1f, 0x8b}):
@@ -51,6 +54,8 @@ func KindOf(mediaType string, head []byte) Kind {
 		return KindTarZstd
 	case len(head) >= 262 && string(head[257:262]) == "ustar":
 		return KindTar
+	case bytes.HasPrefix(head, []byte("PK\x03\x04")), bytes.HasPrefix(head, []byte("PK\x05\x06")):
+		return KindZip
 	}
 	return KindNone
 }
