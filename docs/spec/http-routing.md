@@ -928,9 +928,14 @@ lists the index's manifests and the other routes are `400` naming the platforms)
 through `format.ServeBlob`, so an encrypted repo's are decrypted and the verdict of policy.md
 §6.7 is decided first. In an `oci` repo `<name>` is the repository path below the repo, one
 segment with `/` as `%2F`, and `<version>` a tag or a digest. A layer is read as an archive when
-its media type ends in `tar`, `tar+gzip`, `tar+zstd` or `+zip`, or the extension of its title does (`.tar`, `.tar.gz`,
-`.tgz`, `.tar.zst`: a raw file), or its first bytes say so; any
-other layer is served whole only. An entry is named by `?path=` (the exact bytes the archive
+its media type ends in `tar`, `tar+gzip`, `tar+zstd` or `+zip` (or is `application/zip` or
+`application/java-archive`), or the extension of its title does (`.tar`, `.tar.gz`, `.tgz`,
+`.tar.zst`: a raw file; `.zip`, `.jar`, `.war`, `.ear`, `.aar`, `.whl`, `.nupkg`, `.snupkg`,
+`.vsix`: a zip), or its first bytes say so; any other layer is served whole only. A zip is read
+by its central directory, with ranged reads of the blob (a registry that answers a range whole
+is read past the bytes before it), its entries in the directory's order; an entry encrypted, or
+compressed with a method other than stored, deflate, bzip2 and zstd, is listed and its file is
+`409 CONFLICT`. An entry is named by `?path=` (the exact bytes the archive
 stores, percent-encoded) or `?entry=` (its index in the layer); a path is never cleaned, which is
 why it is not a path segment. A file is served `application/octet-stream`,
 `Content-Disposition: attachment` with the base name stripped of `/`, `\` and control

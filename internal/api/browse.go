@@ -441,7 +441,8 @@ func layerEntry(i int, d ocispec.Descriptor) LayerEntry {
 }
 
 // kindOf is how the layer d is read as an archive: by its media type, then by the extension of
-// its title (a raw file `x.tar.gz`), then by its first bytes when the caller has them.
+// its title (a raw file `x.tar.gz`, a maven artifact `x.jar`), then by its first bytes when the
+// caller has them.
 func kindOf(d ocispec.Descriptor, head []byte) archive.Kind {
 	if k := archive.KindOf(d.MediaType, nil); k != archive.KindNone {
 		return k
@@ -455,8 +456,17 @@ func kindOf(d ocispec.Descriptor, head []byte) archive.Kind {
 	case strings.HasSuffix(t, ".tar"):
 		return archive.KindTar
 	}
+	for _, ext := range zipExtensions {
+		if strings.HasSuffix(t, ext) {
+			return archive.KindZip
+		}
+	}
 	return archive.KindOf(d.MediaType, head)
 }
+
+// zipExtensions are the extensions of a title that say a layer is a zip: a jar and its kin, a
+// wheel, a NuGet package, a VS Code extension.
+var zipExtensions = []string{".zip", ".jar", ".war", ".ear", ".aar", ".whl", ".nupkg", ".snupkg", ".vsix"}
 
 // encrypted reports whether d is an encrypted layer (docs/spec/manifest-profile.md §11): its
 // public options are in its annotations. Browsing reads plaintext only; an encrypted repo's layers
@@ -518,7 +528,7 @@ func (h *handler) getLayer(w http.ResponseWriter, r *http.Request) (int, any, er
 	}
 	defer done()
 	k := kindOf(d, nil)
-	if k == archive.KindNone || k == archive.KindTar {
+	if k == archive.KindNone || k == archive.KindTar || k == archive.KindZip {
 		return 0, nil, &clientError{msg: fmt.Sprintf("decompress: the layer %s is not a compressed tar", d.Digest), err: index.ErrConflict}
 	}
 	blob, err := b.prov.OpenBlob(r.Context(), b.name, d.Digest, "", false)
@@ -612,6 +622,12 @@ func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descr
 		return &clientError{msg: fmt.Sprintf("the layer %s is encrypted: browsing an encrypted repo is not served yet", d.Digest),
 			err: format.ErrUnsupported}
 	}
+	if kindOf(d, nil) == archive.KindZip {
+		if kind != nil {
+			kind(archive.KindZip)
+		}
+		return h.walkZip(ctx, b, d, fn)
+	}
 	blob, err := b.prov.OpenBlob(ctx, b.name, d.Digest, "", false)
 	if err != nil {
 		return fmt.Errorf("api: the layer %s: %w", d.Digest, err)
@@ -620,6 +636,13 @@ func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descr
 	br := bufio.NewReaderSize(blob.Body, 64<<10)
 	head, _ := br.Peek(512) // fewer bytes at the end of a short layer
 	k := kindOf(d, head)
+	if k == archive.KindZip { // a zip its first bytes tell: read at offsets, not as this stream
+		_ = blob.Body.Close()
+		if kind != nil {
+			kind(k)
+		}
+		return h.walkZip(ctx, b, d, fn)
+	}
 	if k == archive.KindNone {
 		return &clientError{msg: fmt.Sprintf("the layer %s (%s) is not an archive Lajstrom reads", d.Digest, d.MediaType), err: index.ErrConflict}
 	}
@@ -777,11 +800,17 @@ func (h *handler) hardlinkTarget(r *http.Request, b *browsed, d ocispec.Descript
 }
 
 // serveEntry streams the bytes of the entry e, asked for as the entry asked (a hardlink's own
-// index), as an attachment.
+// index), as an attachment. Its first bytes are read before the status: data that cannot be read
+// from the start (a zip entry's compression Lajstrom does not read) is an error, not a 200 cut
+// short.
 func (h *handler) serveEntry(w http.ResponseWriter, r *http.Request, b *browsed, d ocispec.Descriptor, e archive.Entry, asked int) error {
-	return h.walkLayer(r.Context(), b, d, func(x archive.Entry, data io.Reader) error {
+	return h.walkLayer(r.Context(), b, d, func(x archive.Entry, raw io.Reader) error {
 		if x.Index != e.Index {
 			return nil
+		}
+		data := bufio.NewReaderSize(raw, 32<<10)
+		if _, err := data.Peek(1); err != nil && !errors.Is(err, io.EOF) {
+			return err
 		}
 		hdr := w.Header()
 		hdr.Set("Content-Type", "application/octet-stream")

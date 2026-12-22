@@ -109,7 +109,14 @@ func TestKindOf(t *testing.T) {
 		{"application/octet-stream", []byte{0x28, 0xb5, 0x2f, 0xfd, 0}, KindTarZstd},
 		{"application/octet-stream", tarHead, KindTar},
 		{"application/vnd.lajstrom.deb.package.v1", []byte("!<arch>\n"), KindNone},
-		{"application/vnd.lajstrom.pypi.wheel.v1+zip", []byte("PK\x03\x04"), KindNone},
+		{"application/vnd.lajstrom.pypi.wheel.v1+zip", []byte("PK\x03\x04"), KindZip},
+		{"application/vnd.lajstrom.pypi.sdist.v1+zip", nil, KindZip},
+		{"application/zip", nil, KindZip},
+		{"application/java-archive", nil, KindZip},
+		{"application/epub+zip", nil, KindZip},
+		{"application/vnd.lajstrom.maven.artifact.v1", []byte("PK\x03\x04\x14\x00"), KindZip},
+		{"application/vnd.lajstrom.raw.file.v1", []byte("PK\x05\x06"), KindZip},
+		{"application/vnd.lajstrom.rpm.package.v1", []byte{0xed, 0xab, 0xee, 0xdb}, KindNone},
 	} {
 		if got := KindOf(tc.mt, tc.head); got != tc.want {
 			t.Errorf("KindOf(%q, %q) = %q, want %q", tc.mt, tc.head, got, tc.want)

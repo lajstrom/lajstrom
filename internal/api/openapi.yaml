@@ -745,7 +745,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device; code CONFLICT.
+          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device, or a zip entry encrypted or compressed with a method Lajstrom does not read; code CONFLICT.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -816,7 +816,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device; code CONFLICT.
+          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device, or a zip entry encrypted or compressed with a method Lajstrom does not read; code CONFLICT.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -876,7 +876,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image, or a zip entry encrypted or compressed with a method Lajstrom does not read; code CONFLICT.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -934,7 +934,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image, or a zip entry encrypted or compressed with a method Lajstrom does not read; code CONFLICT.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -985,7 +985,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image, or a zip entry encrypted or compressed with a method Lajstrom does not read; code CONFLICT.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -4317,7 +4317,7 @@ components:
         archive:
           description: The kind Lajstrom reads the layer as; null for a blob served whole only.
           type: [string, "null"]
-          enum: [tar, tar+gzip, tar+zstd, null]
+          enum: [tar, tar+gzip, tar+zstd, zip, null]
     EntryList:
       description: A page of an archive layer's entries (#1446).
       type: object
