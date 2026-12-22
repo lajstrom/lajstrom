@@ -98,8 +98,9 @@ The rules:
   - The same pass keeps a gzip checkpoint every 4 MiB in a bounded per-replica memory cache
     (`browse.memory`, 256 MiB). Without checkpoints, a file read streams from the start of the
     layer.
-  - eStargz and `zstd:chunked` layers are read through their own table of contents, with range
-    reads of the blob.
+  - eStargz and `zstd:chunked` layers are listed by Lajstrom's own pass, as any `tar+gzip` and
+    `tar+zstd` layer; a file read starts at the file's own gzip member or zstd frame (amended
+    below: their own table of contents is not read).
   - A layer over `browse.syncSize` (1 GiB) is indexed in the background, and the request is
     answered `202` with `Retry-After`.
   - In an encrypted repo, a table of contents is kept in memory only. The database holds no
@@ -112,8 +113,30 @@ The rules:
 - A file read costs the server CPU, which `/v2` never did. The limits and the queue bound it, and
   the access log shows it.
 - A replica restart loses its checkpoints. The next file read of a large `tar+gzip` layer
-  streams from the start until a listing rebuilds them.
+  streams from the start, and leaves the checkpoints it passes for the reads after it.
 - `manage` gains a read that a verdict does not stop. That is deliberate, and it is audited.
 - Follow-ups, each its own issue: nested archives (a jar in a layer, the `data.tar` of a `.deb`),
   `ar` and `cpio`, per-repo limits, `Range` on a file, and keeping checkpoints across restarts as
   an attachment (option b) if large layers show the need.
+
+## Amendment: eStargz and zstd:chunked by Lajstrom's own pass (#1446, 2026-12-22)
+
+The decision read eStargz and `zstd:chunked` layers through their own table of contents. That
+table is written by whoever pushed the layer: a JSON list of entries beside the tar, which nothing
+obliges to match the tar. A listing read from it shows what the pusher declared, and a layer can
+hide a file from the listing, from the merged view and from what the image hides, while its tar
+holds it. Checking the declared table against the tar takes the very pass it was to save.
+Browsing exists to show what a layer really holds, so:
+
+- eStargz and `zstd:chunked` layers are listed by Lajstrom's own pass, as any `tar+gzip` and
+  `tar+zstd` layer. Their tables of contents are not read, and `layer_tocs.kind` is the
+  compression, as for any layer.
+- What the formats give is kept. They write a gzip member or a zstd frame for each file and
+  chunk, which Lajstrom's pass keeps as checkpoints (#1477), so a file read starts at the file's
+  own member or frame (#1478). Inside a single gzip member, the most common layer, the pass keeps
+  a deflate block's start every 4 MiB with its window (#1479).
+- The cost is the first listing of such a layer: one pass, as for a plain image layer, in the
+  background over `browse.syncSize`.
+- Not decided: comparing the declared table with what the pass read, and marking a layer whose
+  table does not match its content, which an honest writer never produces. That is its own issue
+  if it is wanted.
