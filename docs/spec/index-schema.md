@@ -710,7 +710,10 @@ publishes never wait on each other crosswise. A claim with the same digest is sh
 two replicas publishing the same bytes; on a package path, the publishes of one spelling. A
 fresh claim with another digest is a `409`: on a tag, other bytes; on a package path, another
 spelling being published. A package of the package path with another name is a `409` naming
-that name. A publish refused by a claim or by the package pushes no manifest. An upload of a
+that name. A publish refused by a claim or by the package pushes no manifest. A claim is not a
+lock, though: a stale claim is taken over, and a release deletes a claim that another publish
+shares, while the publish that held it may still be on its way to its push; so the push itself
+goes under the lock of the tag (below), which checks the tag in the backend again. An upload of a
 frontend whose tag a fresh claim of another digest holds takes that claim's manifest over when
 the registry has it with the same name and file layers: the retry of a publish that the
 visibility barrier answered `503`, which keeps its claims, built again with another
@@ -832,6 +835,21 @@ pushed during a delete is then either counted by it or pushed after it. One oper
 such lock, never two, since `WithReferrersLock` holds a connection of the pool, with the one
 exception below. Approved by the maintainer on 2026-11-10 (#284).
 
+A publish to a managed repo pushes its manifest under the **lock of its tag**: the lock keyed by
+its OCI repository and the digest of `lajstrom.tag-lock:` followed by the tag of its claim
+(lower-cased on a registry that folds the case of tags), which is no manifest's digest and so
+never one of the locks above. Under it ingest resolves the tag in the backend again, and pushes
+only when the tag is free there or names the publish's own manifest; another manifest there is
+the `409` (`index.TagConflictError`), and nothing is pushed. It closes what the claims leave open:
+a publish whose claim went stale and was taken over, or was released by a publish that shared it,
+while it was on its way to its push (the close of a streamed file, a retry of
+`MANIFEST_BLOB_UNKNOWN`, a process that stalled), would otherwise push after the winner and move
+the tag. The lock is taken for each attempt of the push, so that the backoff between attempts holds
+no connection of the pool, and alone: never inside a journal lock, another tag lock or `Store.Tx`.
+A lock that its transaction lost while the push ran (above, #615) leaves that gap open: the push
+fails with `503`, and another publish may have pushed the tag meanwhile, so that one of the two
+manifests is left under it.
+
 A delete writes its rows in the index, and its audit row, before it releases its lock, so that
 the writer that takes the lock next reads the index without the version (#72). A conditional
 delete of an npm version (`format.Condition`, http-routing.md §4) takes two locks, in one order:
@@ -843,7 +861,7 @@ which then refuses the version, or after its rows are gone, and is refused itsel
 is the journal lock before a tag lock, never the other way**: nothing waits for a journal lock
 while it holds a tag lock. A journal append, the delete of a journal entry and reindex's journal
 pass take the journal lock alone; a referrer push, a push by tag and every other delete take a
-tag lock alone. So two operations never wait on each other crosswise. On Postgres the delete
+tag lock alone, and a publish's push the lock of its tag alone. So two operations never wait on each other crosswise. On Postgres the delete
 holds two connections of the pool for the locks and a third for the transaction of its rows, as
 a journal append holds one for its lock and one for its transaction: when the pool is
 exhausted, a delete that waits for a connection waits until one is free or its request ends.
