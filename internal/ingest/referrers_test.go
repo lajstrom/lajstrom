@@ -373,7 +373,8 @@ func TestPutReferrerSubjectDeleted(t *testing.T) {
 		must(t, rr.Referrers(t.Context(), subject, "", func(page []ocispec.Descriptor) error { listed = append(listed, page...); return nil }))
 		same(t, "referrers listed after the delete", []ocispec.Descriptor(nil), listed)
 		lock := "raw/scratch/notes@" + subject.Digest.String()
-		same(t, "locks: the delete's, then the push's", []string{lock, lock}, rec.locks)
+		same(t, "locks: the delete's, its package's journal lock and its tag lock, then the push's",
+			[]string{"raw/scratch/notes@" + profile.EmptyConfig.Digest.String(), lock, lock}, rec.locks)
 		same(t, "manifest pushes", []bool(nil), rec.pushes)
 		if ev := e.rows(t).Audit[0]; ev.Action != "push" || ev.Digest != r.Desc.Digest || ev.State != index.AuditFailed {
 			t.Errorf("api %t: the audit row of the refused push: %s %s %s", api, ev.Action, ev.Digest, ev.State)

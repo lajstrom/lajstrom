@@ -1371,6 +1371,8 @@ longer than `reconcile.graceAge` is outside them
   repeat of a manifest the repo has passes, as it writes nothing.
 - **Tests.** `TestConditionalDelete`, `TestConditionalDeletePointers` (the lock order),
   `TestConditionalDeleteRepublishRace`, `TestConditionalDeleteDistTagRace` (goroutines, `-race`),
+  `TestConditionalDeleteRank` (a delete of another version waits for the rank's check and
+  delete), `TestRanks`, `TestBatchDeleteKeep`, `TestBatchDeleteKeptAfterAnotherDelete`,
   `TestDeleteVersionConditions`, `TestBatchDelete`, `TestAdminRetention`,
   `TestManifestHookCreated`, `TestManifestHookCreatedRepeat`; `retention.sh`, and O-03 in
   `oras.sh` (a manifest created a year back).

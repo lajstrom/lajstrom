@@ -4544,6 +4544,21 @@ components:
           type: string
           pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
           description: The job id for the audit rows; a new one when absent.
+        keepLast:
+          type: integer
+          minimum: 0
+          description: >-
+            Keep the newest N versions of the package (of a maven package, the releases), ranked
+            again when each item is deleted (kept).
+        keepBuilds:
+          type: integer
+          minimum: 0
+          description: A maven repo only. Keep the newest N builds of each SNAPSHOT version (kept).
+        keepNewest:
+          type: boolean
+          description: >-
+            Keep the newest version of the package (of a maven package, the newest release and
+            the newest build of each SNAPSHOT version) (kept).
     BatchDeleteItem:
       type: object
       required: [package, version, digests]
@@ -4573,7 +4588,7 @@ components:
         version: {type: string}
         status:
           type: string
-          enum: [deleted, changed, protected, young, gone, error]
+          enum: [deleted, changed, protected, young, kept, gone, error]
         message: {type: string, description: "Why, for every status but deleted."}
         digests:
           type: array

@@ -47,7 +47,8 @@ import (
 //  3. Under the tag lock of the manifest (Store.WithReferrersLock, keyed by its subject when it
 //     has one, else by its own digest; a journal tag _j<seq> of an npm package under the
 //     package's journal lock instead, keyed by the empty blob's digest, docs/spec/
-//     manifest-profile.md §8), with the referrers API or without: on an oci repo a
+//     manifest-profile.md §8), a version's inside its package's journal lock, with the
+//     referrers API or without: on an oci repo a
 //     delete by tag lists the repository's tags and resolves each, and a manifest that other
 //     tags also name is refused, index.ErrConflict naming them, and nothing changes (#284).
 //     The referrers go first, each with its own referrers before it: cosign's legacy manifests
@@ -83,11 +84,13 @@ import (
 //
 // A delete with del.Condition is a compare-and-delete of a version (format.Condition): the
 // reference must be a digest, and a digest that is no version of the package's is refused, never
-// deleted as another manifest. An npm version's delete takes the package's journal lock before
-// the tag lock, so that no dist-tag moves onto it meanwhile (docs/spec/index-schema.md,
-// Coordination: the journal lock before a tag lock). Under the locks the version is read again
-// by its digest (deletion.check), and a condition that fails deletes nothing and writes no audit
-// row: it is refused before the row, as a delete by tag of a manifest other tags name is.
+// deleted as another manifest. The delete of a version takes the package's journal lock before
+// the tag lock, so that no dist-tag moves onto it and no other version of the package is deleted
+// meanwhile (docs/spec/index-schema.md, Coordination: the journal lock before a tag lock). Under
+// the locks the version is read again by its digest (deletion.check), with the package's
+// versions when the condition ranks it (Condition.Rank), and a condition that fails deletes
+// nothing and writes no audit row: it is refused before the row, as a delete by tag of a
+// manifest other tags name is.
 //
 // Errors wrap provider.ErrUnsupported (the backend does not delete manifests), index.ErrNotFound
 // (nothing to delete), index.ErrConflict (other tags name the manifest: the error has a method
@@ -384,9 +387,11 @@ const maxManifestBytes = 16 << 20
 // lock of the subject of a referrer, whose tag-schema index its delete rewrites without the
 // referrers API, else of the target, whose own index goes; a journal entry's is the package's
 // journal lock. A push by tag to an oci repo holds the same lock, so a tag pushed meanwhile is
-// either counted by refuseTagged or pushed after the delete. A conditional delete of an npm
-// version takes the package's journal lock first, which every move of a dist-tag holds: the
-// journal lock before a tag lock, never the other way.
+// either counted by refuseTagged or pushed after the delete. The delete of a version, of any
+// format, conditional or not, takes its package's journal lock first, which every move of a
+// dist-tag and every other delete of a version of the package holds: so a condition checked
+// under it, a pointer or the rank among the package's versions, still holds when the rows go.
+// The journal lock before a tag lock, never the other way.
 func (d *deletion) locked(ctx context.Context, fn func(context.Context) error) error {
 	key := d.target.Digest
 	switch {
@@ -396,13 +401,10 @@ func (d *deletion) locked(ctx context.Context, fn func(context.Context) error) e
 		key = d.subject
 	}
 	tagLocked := func(ctx context.Context) error { return d.p.index.WithReferrersLock(ctx, d.name, key, fn) }
-	if d.del.Condition != nil && d.repo.Format == "npm" && !d.journal {
+	if d.version != nil && d.pkg != nil && !d.journal {
 		// The package's journal lock is keyed by its name_oci, where its journal is, also for a
 		// version whose manifest is at another form of it (#642).
-		journal := d.name
-		if d.pkg != nil {
-			journal = ociName(d.repo, d.pkg.NameOCI)
-		}
+		journal := ociName(d.repo, d.pkg.NameOCI)
 		return d.p.index.WithReferrersLock(ctx, journal, profile.EmptyConfig.Digest, tagLocked)
 	}
 	return tagLocked(ctx)
@@ -410,7 +412,8 @@ func (d *deletion) locked(ctx context.Context, fn func(context.Context) error) e
 
 // check checks the condition of a conditional delete under its locks (format.Condition): the
 // version is read again by its digest, which must still be the version and variant the client
-// read, published no later than the cut-off, and, unforced, named by no pointer of its package.
+// read, published no later than the cut-off, not kept by the rank rules among the package's
+// versions as they are (Condition.Rank), and, unforced, named by no pointer of its package.
 // A delete without a condition passes.
 func (d *deletion) check(ctx context.Context) error {
 	c := d.del.Condition
@@ -429,6 +432,15 @@ func (d *deletion) check(ctx context.Context) error {
 	d.version = v
 	if !c.UnmodifiedSince.IsZero() && v.CreatedAt.Truncate(time.Second).After(c.UnmodifiedSince) {
 		return &format.RefusedError{Reason: format.RefusedYoung, Subject: d.subjectOfCondition(), PublishedAt: v.CreatedAt}
+	}
+	if c.Rank != nil {
+		rows, err := d.p.index.ListVersions(ctx, d.pkg.ID)
+		if err != nil {
+			return fmt.Errorf("ingest: versions of %s: %w", d.pkg.Name, err)
+		}
+		if err := c.Rank(ctx, rows); err != nil {
+			return err
+		}
 	}
 	if c.Force {
 		return nil
