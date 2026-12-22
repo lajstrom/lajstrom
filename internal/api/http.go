@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lajstrom/lajstrom/internal/archive"
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/auth/ci"
 	"github.com/lajstrom/lajstrom/internal/format"
@@ -102,6 +103,9 @@ type Options struct {
 	// Policy decides the browsing routes of a version (docs/spec/policy.md §6.7) as the frontends'
 	// downloads are decided: serve's decider, the one of format.Deps. nil allows everything.
 	Policy *policy.Decider
+	// BrowseLimits bound each pass over a layer of the browsing routes (configuration.md, browse); a
+	// zero field takes its default.
+	BrowseLimits archive.Limits
 	// Rules is the service behind /api/v1/policy/rules (docs/spec/policy.md §7); nil answers
 	// them 501.
 	Rules *Rules
@@ -255,7 +259,7 @@ func New(o Options) http.Handler {
 	h := &handler{repos: o.Repos, tokens: o.Tokens, users: o.Users, bindings: o.Bindings, auth: o.Auth, reindex: o.Reindex,
 		deleter: o.Deleter, prefetcher: o.Prefetcher, journal: o.Journal, boot: o.Bootstrap, info: o.Info, log: o.Log,
 		webhooks: o.Webhooks, passwords: o.Passwords, loginLifetime: o.LoginLifetime, loginIdle: o.LoginIdle, handoffs: o.Handoffs, proofs: o.DPoP,
-		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy,
+		registries: o.Registries, providers: o.Providers, maxManifest: o.MaxManifestSize, policy: o.Policy, browse: o.BrowseLimits,
 		rules: o.Rules, verdicter: o.Verdicter, policyKey: o.PolicyKey,
 		locate: o.Locate, ci: o.CIPolicies, authenticate: o.Authenticate, requireReason: o.RequireReason, secondAdmin: o.SecondAdmin,
 		approvals: o.Approvals, access: o.Access}
@@ -325,6 +329,8 @@ func (h *handler) routes() []route {
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/referrers", h.listReferrers},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers", h.listLayers},
 		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}", h.getLayer},
+		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}/entries", h.listEntries},
+		{"GET /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}/file", h.getLayerFile},
 		{"POST /api/v1/repos/{format}/{repo}/versions:delete", h.deleteVersions},
 		{"DELETE /api/v1/repos/{format}/{repo}/upstream-cache", h.purgeUpstreamCache},
 		{"POST /api/v1/repos/{format}/{repo}/prefetch", h.prefetch},
@@ -428,7 +434,9 @@ type handler struct {
 	// not positive.
 	providers provider.Set
 	// policy is Options.Policy.
-	policy      *policy.Decider
+	policy *policy.Decider
+	// browse is Options.BrowseLimits.
+	browse      archive.Limits
 	maxManifest int64
 	// rules, verdicter and policyKey are Options.Rules, Options.Verdicter and Options.PolicyKey.
 	rules     *Rules

@@ -10,12 +10,14 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/lajstrom/lajstrom/internal/archive"
 	"github.com/lajstrom/lajstrom/internal/index"
 	"github.com/lajstrom/lajstrom/internal/policy"
 	"github.com/lajstrom/lajstrom/internal/provider"
@@ -35,16 +37,36 @@ type browseFixture struct {
 	manifestD digest.Digest // the sdist variant's manifest
 }
 
-// tarOfFiles is a tar of the files named and given in pairs: name, data, name, data...
-func tarOfFiles(t *testing.T, pairs ...string) []byte {
+// tarEntry is an entry of a test tar: its header, and its data for a file.
+type tarEntry struct {
+	h    tar.Header
+	data string
+}
+
+// sdistEntries are the sdist's: a directory, files, a symlink, a hardlink, a second PKG-INFO that
+// extraction leaves, and a path that climbs.
+var sdistEntries = []tarEntry{
+	{h: tar.Header{Name: "requests-2.0/", Typeflag: tar.TypeDir, Mode: 0o755}},
+	{h: tar.Header{Name: "requests-2.0/PKG-INFO"}, data: "Name: requests\n"},
+	{h: tar.Header{Name: "requests-2.0/.env"}, data: "TOKEN=secret\n"},
+	{h: tar.Header{Name: "requests-2.0/setup.py"}, data: "setup()\n"},
+	{h: tar.Header{Name: "requests-2.0/link", Typeflag: tar.TypeSymlink, Linkname: "setup.py"}},
+	{h: tar.Header{Name: "requests-2.0/hard", Typeflag: tar.TypeLink, Linkname: "requests-2.0/setup.py"}},
+	{h: tar.Header{Name: "requests-2.0/PKG-INFO"}, data: "Name: requests\nVersion: 2.0\n"},
+	{h: tar.Header{Name: "../escape"}, data: "x"},
+}
+
+func tarOfEntries(t *testing.T, entries []tarEntry) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w := tar.NewWriter(&b)
-	for len(pairs) >= 2 {
-		name, data := pairs[0], pairs[1]
-		pairs = pairs[2:]
-		must(t, w.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg}))
-		_, err := io.WriteString(w, data)
+	for _, e := range entries {
+		h := e.h
+		if h.Typeflag == 0 {
+			h.Typeflag, h.Mode, h.Size = tar.TypeReg, 0o644, int64(len(e.data))
+		}
+		must(t, w.WriteHeader(&h))
+		_, err := io.WriteString(w, e.data)
 		must(t, err)
 	}
 	must(t, w.Close())
@@ -60,8 +82,7 @@ func newBrowseFixture(t *testing.T, o Options) *browseFixture {
 	repo := f.create(t, "pypi", "libs")
 	rr, err := f.fake.Repository(ctx, "pypi/libs/requests")
 	must(t, err)
-	f.tarball = tarOfFiles(t, "requests-2.0/PKG-INFO", "Name: requests\n", "requests-2.0/.env", "TOKEN=secret\n",
-		"requests-2.0/setup.py", "setup()\n")
+	f.tarball = tarOfEntries(t, sdistEntries)
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
 	_, err = zw.Write(f.tarball)
@@ -194,4 +215,92 @@ func TestBrowseNames(t *testing.T) {
 			t.Errorf("kindOf(raw %q) = %q, want %q", title, got, want)
 		}
 	}
+}
+
+// TestListEntries: the layer's entries as the archive stores them, in its order.
+func TestListEntries(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	base := versionPath + "/layers/" + f.sdistD.String() + "/entries?variant=sdist"
+	var all EntryList
+	decodeJSON(t, f.do(http.MethodGet, base, "", admin), http.StatusOK, &all)
+	if len(all.Entries) != len(sdistEntries) || all.Next != "" || all.Truncated != "" {
+		t.Fatalf("all: %d entries, next %q, truncated %q; want %d and neither", len(all.Entries), all.Next, all.Truncated, len(sdistEntries))
+	}
+	for i, e := range all.Entries {
+		w := sdistEntries[i]
+		if e.Index != i || e.Path != w.h.Name || e.LinkTarget != w.h.Linkname || e.Size != int64(len(w.data)) {
+			t.Errorf("entry %d: %+v, want %s", i, e, w.h.Name)
+		}
+	}
+	if all.Entries[0].Type != "dir" || all.Entries[4].Type != "symlink" || all.Entries[5].Type != "hardlink" || all.Entries[7].Path != "../escape" {
+		t.Errorf("types: %+v", all.Entries)
+	}
+}
+
+// TestListEntriesPages: pages of 3 follow next to the end; a cursor that is no next is 400; a
+// layer that is no archive 409; a pass that reaches a limit answers what it read, truncated.
+func TestListEntriesPages(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	base := versionPath + "/layers/" + f.sdistD.String() + "/entries?variant=sdist"
+	var got []LayerFile
+	next := ""
+	for pages := 0; pages < 5; pages++ {
+		var p EntryList
+		decodeJSON(t, f.do(http.MethodGet, base+"&limit=3"+next, "", admin), http.StatusOK, &p)
+		got = append(got, p.Entries...)
+		if p.Next == "" {
+			break
+		}
+		next = "&cursor=" + p.Next
+	}
+	if len(got) != len(sdistEntries) || got[3].Index != 3 || got[7].Index != 7 {
+		t.Errorf("pages of 3: %d entries, want %d in order", len(got), len(sdistEntries))
+	}
+	wantError(t, f.do(http.MethodGet, base+"&cursor=bm9wZQ", "", admin), http.StatusBadRequest, codeInvalid)
+	wantError(t, f.do(http.MethodGet, versionPath+"/layers/"+f.wheelD.String()+"/entries?variant=py3-none-any", "", admin),
+		http.StatusConflict, codeConflict)
+
+	g := newBrowseFixture(t, Options{BrowseLimits: archive.Limits{MaxEntries: 4}})
+	var cut EntryList
+	decodeJSON(t, g.do(http.MethodGet, base, "", admin), http.StatusOK, &cut)
+	if len(cut.Entries) != 4 || cut.Truncated != "maxEntries" || cut.Next != "" {
+		t.Errorf("limited: %d entries, truncated %q, next %q; want 4, maxEntries, none", len(cut.Entries), cut.Truncated, cut.Next)
+	}
+}
+
+// TestGetLayerFile: an entry's bytes by path (the last of that path) or by index, as an attachment
+// with the layer and the entry named; a hardlink serves its target; a symlink and a directory are
+// 409; a path the layer does not have 404; a limit reached before the entry 422.
+func TestGetLayerFile(t *testing.T) {
+	f := newBrowseFixture(t, Options{})
+	base := versionPath + "/layers/" + f.sdistD.String() + "/file?variant=sdist&"
+	for _, tc := range []struct{ query, body, entry, name string }{
+		{"path=requests-2.0/.env", "TOKEN=secret\n", "2", ".env"},
+		{"path=requests-2.0/PKG-INFO", "Name: requests\nVersion: 2.0\n", "6", "PKG-INFO"},
+		{"entry=1", "Name: requests\n", "1", "PKG-INFO"},
+		{"path=requests-2.0/hard", "setup()\n", "5", "setup.py"},
+		{"path=../escape", "x", "7", "escape"},
+	} {
+		rr := f.do(http.MethodGet, base+tc.query, "", admin)
+		if rr.Code != http.StatusOK || rr.Body.String() != tc.body {
+			t.Errorf("%s: %d %q, want 200 %q", tc.query, rr.Code, rr.Body, tc.body)
+			continue
+		}
+		hdr := rr.Header()
+		if hdr.Get("Lajstrom-Entry") != tc.entry || hdr.Get("Lajstrom-Layer") != f.sdistD.String() ||
+			hdr.Get("Content-Type") != "application/octet-stream" || hdr.Get("Content-Disposition") != "attachment; filename="+tc.name ||
+			hdr.Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+			t.Errorf("%s: headers %v", tc.query, hdr)
+		}
+	}
+	wantError(t, f.do(http.MethodGet, base+"path=requests-2.0/link", "", admin), http.StatusConflict, codeConflict, `symlink to "setup.py"`)
+	wantError(t, f.do(http.MethodGet, base+"entry=0", "", admin), http.StatusConflict, codeConflict, "is a dir")
+	wantError(t, f.do(http.MethodGet, base+"path=nothing", "", admin), http.StatusNotFound, codeNotFound)
+	wantError(t, f.do(http.MethodGet, base+"entry=99", "", admin), http.StatusNotFound, codeNotFound)
+	wantError(t, f.do(http.MethodGet, base+"path=a&entry=1", "", admin), http.StatusBadRequest, codeInvalid)
+	wantError(t, f.do(http.MethodGet, strings.TrimSuffix(base, "&"), "", admin), http.StatusBadRequest, codeInvalid)
+	wantError(t, f.do(http.MethodGet, base+"entry=x", "", admin), http.StatusBadRequest, codeInvalid)
+
+	g := newBrowseFixture(t, Options{BrowseLimits: archive.Limits{MaxEntries: 2}})
+	wantError(t, g.do(http.MethodGet, base+"entry=5", "", admin), http.StatusUnprocessableEntity, codeInvalid, "browse.maxEntries")
 }
