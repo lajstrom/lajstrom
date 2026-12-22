@@ -651,12 +651,25 @@ func (h *handler) walkLayerKind(ctx context.Context, b *browsed, d ocispec.Descr
 	if kind != nil {
 		kind(k)
 	}
+	return h.walkTar(ctx, d, br, k, key, fn)
+}
+
+// walkTar walks the tar layer d of kind from br, keeping the checkpoints it meets; one of an
+// encrypted repo (key not nil) read to its end is authenticated.
+func (h *handler) walkTar(ctx context.Context, d ocispec.Descriptor, br *bufio.Reader, k archive.Kind, key *format.BlobKey,
+	fn func(archive.Entry, io.Reader) error) error {
 	stopped := false
-	err = archive.Walk(ctx, br, k, d.Size, h.browse, func(e archive.Entry, r io.Reader) error {
+	var met []archive.Checkpoint
+	var onCheckpoint func(archive.Checkpoint)
+	if k == archive.KindTarGzip || k == archive.KindTarZstd {
+		onCheckpoint = func(c archive.Checkpoint) { met = append(met, c) }
+	}
+	err := archive.WalkCheckpoints(ctx, br, k, d.Size, h.browse, onCheckpoint, func(e archive.Entry, r io.Reader) error {
 		err := fn(e, r)
 		stopped = errors.Is(err, archive.ErrStop)
 		return err
 	})
+	h.keepCheckpoints(d, met)
 	if err == nil && key != nil && !stopped {
 		// The archive's end is not the layer's: what is after it is read, so that the layer's
 		// HMAC and digest are checked.
@@ -818,10 +831,7 @@ func (h *handler) hardlinkTarget(r *http.Request, b *browsed, d ocispec.Descript
 // from the start (a zip entry's compression Lajstrom does not read) is an error, not a 200 cut
 // short.
 func (h *handler) serveEntry(w http.ResponseWriter, r *http.Request, b *browsed, d ocispec.Descriptor, e archive.Entry, asked int) error {
-	return h.walkLayer(r.Context(), b, d, func(x archive.Entry, raw io.Reader) error {
-		if x.Index != e.Index {
-			return nil
-		}
+	send := func(x archive.Entry, raw io.Reader) error {
 		data := bufio.NewReaderSize(raw, 32<<10)
 		if _, err := data.Peek(1); err != nil && !errors.Is(err, io.EOF) {
 			return err
@@ -836,6 +846,18 @@ func (h *handler) serveEntry(w http.ResponseWriter, r *http.Request, b *browsed,
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.Copy(w, data); err != nil && r.Context().Err() == nil {
 			h.log.Warn("api: an entry's stream broke", "digest", d.Digest, "entry", x.Index, "error", err)
+		}
+		return nil
+	}
+	if k := kindOf(d, nil); seekable(k, e) {
+		return h.serveEntryAt(r.Context(), b, d, k, e, send)
+	}
+	return h.walkLayer(r.Context(), b, d, func(x archive.Entry, raw io.Reader) error {
+		if x.Index != e.Index {
+			return nil
+		}
+		if err := send(x, raw); err != nil {
+			return err
 		}
 		return archive.ErrStop
 	})
