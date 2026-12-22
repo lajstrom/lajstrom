@@ -921,7 +921,11 @@ curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sh
   file past one is `422 INVALID` naming it.
 - **The first listing of a layer** reads it once and keeps its table of contents
   ([index-schema.md](spec/index-schema.md), `layer_tocs`); the next ones, and the files, read
-  that. A layer over `browse.syncSize` is indexed in the background: `202` with
+  that. A file of a `tar` layer is one ranged read of the blob at its data; of a `tar+gzip` or
+  `tar+zstd` layer, a read from the last checkpoint before it, where the decompression starts
+  again: the start of a gzip member or of a zstd frame, which eStargz and `zstd:chunked` write
+  for every file. The passes and the reads keep the checkpoints they meet in the replica's
+  memory (`browse.memory`); a layer of one gzip member has one, its start. A layer over `browse.syncSize` is indexed in the background: `202` with
   `{"state": "building"}` and `Retry-After`, until it is done. A replica runs `browse.passes`
   such passes at once, and a layer beyond them starts at a later request; the merged view starts
   every layer it lacks at once. A pass that fails is the answer for its layer for a minute, then
