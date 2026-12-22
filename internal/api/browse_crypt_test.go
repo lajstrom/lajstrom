@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -52,6 +54,8 @@ type cryptFixture struct {
 	wheelD       digest.Digest
 	sdistPlain   digest.Digest
 	keys         keyring
+	client       []byte   // the manifest as the client pushed it
+	plain        [][]byte // the layers' plaintexts, in order
 }
 
 const vaultPath = "/api/v1/repos/pypi/vault/packages/secrets/versions/1.0"
@@ -80,8 +84,11 @@ func newCryptFixture(t *testing.T, withKeys, tamper bool, opts ...func(*Options)
 	must(t, err)
 	must(t, zw.Close())
 	f.sdist, f.wheel = gz.Bytes(), zipOfEntries(t, wheelEntries)
+	// The manifest is stored as ingest stores it: the client's, its layers changed in place by
+	// profile.EncryptManifest, with a row of blob_map for each layer and one for the manifest.
 	var rows []index.BlobMap
-	seal := func(plain []byte, mt, title, fp string, tamper bool) ocispec.Descriptor {
+	stored := map[digest.Digest]profile.EncryptedLayer{}
+	seal := func(plain []byte, mt, title, fp string, tamper bool) (ocispec.Descriptor, digest.Digest) {
 		opts := blobcrypt.NewPrivate()
 		opts.Digest = digest.FromBytes(plain)
 		ct, mac, err := blobcrypt.Seal(opts, plain)
@@ -89,28 +96,35 @@ func newCryptFixture(t *testing.T, withKeys, tamper bool, opts ...func(*Options)
 		if tamper {
 			ct[len(ct)-1] ^= 1 // after the tar's end: the tar reads, the layer's HMAC does not match
 		}
-		d := ocispec.Descriptor{MediaType: mt + "+encrypted", Digest: digest.FromBytes(ct), Size: int64(len(ct)),
-			Annotations: map[string]string{ocispec.AnnotationTitle: title, profile.AnnotationEncPubOpts: blobcrypt.EncodePublic(mac)}}
+		d := ocispec.Descriptor{MediaType: "application/octet-stream", Digest: digest.FromBytes(ct), Size: int64(len(ct))}
 		must(t, rr.Push(ctx, d, bytes.NewReader(ct)))
 		f.keys[fp] = opts
 		rows = append(rows, index.BlobMap{RepoID: repo.ID, Path: "secrets", Kind: index.BlobMapBlob, Plain: opts.Digest, Stored: d.Digest,
 			Size: d.Size, KeyFingerprint: fp, Wrapped: "jwe of " + fp, PubOpts: blobcrypt.EncodePublic(mac)})
-		return d
+		stored[opts.Digest] = profile.EncryptedLayer{Stored: d.Digest, JWE: "jwe of " + fp, PubOpts: blobcrypt.EncodePublic(mac)}
+		f.plain = append(f.plain, plain)
+		return ocispec.Descriptor{MediaType: mt, Digest: opts.Digest, Size: int64(len(plain)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: title}}, d.Digest
 	}
-	sdist := seal(f.sdist, "application/vnd.lajstrom.pypi.sdist.v1.tar+gzip", "secrets-1.0.tar.gz", "k1", false)
-	wheel := seal(f.wheel, "application/vnd.lajstrom.pypi.wheel.v1+zip", "secrets-1.0-py3-none-any.whl", "k2", false)
-	plainTar := seal(append(bytes.Clone(f.tarball), make([]byte, 4096)...), "application/vnd.lajstrom.raw.file.v1", "x.tar", "k3", tamper)
-	f.sdistD, f.wheelD, f.tarD, f.sdistPlain = sdist.Digest, wheel.Digest, plainTar.Digest, digest.FromBytes(f.sdist)
-	must(t, f.st.PutBlobMap(ctx, rows))
+	sdist, sdistD := seal(f.sdist, "application/vnd.lajstrom.pypi.sdist.v1.tar+gzip", "secrets-1.0.tar.gz", "k1", false)
+	wheel, wheelD := seal(f.wheel, "application/vnd.lajstrom.pypi.wheel.v1+zip", "secrets-1.0-py3-none-any.whl", "k2", false)
+	plainTar, tarD := seal(append(bytes.Clone(f.tarball), make([]byte, 4096)...), "application/vnd.lajstrom.raw.file.v1", "x.tar", "k3", tamper)
+	f.sdistD, f.wheelD, f.tarD, f.sdistPlain = sdistD, wheelD, tarD, sdist.Digest
 	pkg := index.Package{RepoID: repo.ID, Name: "secrets", NameOCI: "secrets"}
 	must(t, f.st.UpsertPackage(ctx, &pkg))
 	m := ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
 		ArtifactType: "application/vnd.lajstrom.pypi.v1", Config: ocispec.DescriptorEmptyJSON, Layers: []ocispec.Descriptor{sdist, wheel, plainTar},
 		Annotations: map[string]string{"lajstrom.version": "1.0"}}
-	raw, err := json.Marshal(m)
+	client, err := json.Marshal(m)
 	must(t, err)
+	raw, err := profile.EncryptManifest(client, stored, "")
+	must(t, err)
+	f.client = client
 	desc := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: digest.FromBytes(raw), Size: int64(len(raw))}
 	must(t, rr.Push(ctx, desc, bytes.NewReader(raw)))
+	rows = append(rows, index.BlobMap{RepoID: repo.ID, Path: "secrets", Kind: index.BlobMapManifest, Plain: digest.FromBytes(client),
+		Stored: desc.Digest, Size: desc.Size})
+	must(t, f.st.PutBlobMap(ctx, rows))
 	must(t, f.st.UpsertVersion(ctx, &index.Version{PackageID: pkg.ID, Version: "1.0", Tag: "1.0", Digest: desc.Digest,
 		ArtifactType: "application/vnd.lajstrom.pypi.v1", CreatedAt: testNow}))
 	return f
@@ -220,5 +234,69 @@ func TestTOCMemory(t *testing.T) {
 	m.put("big", make([]byte, 26), "")
 	if _, _, ok := m.get("big"); ok || m.used != 15 {
 		t.Errorf("used %d, big kept %v; want 15 and not", m.used, ok)
+	}
+}
+
+// TestBrowseEncryptedArchive: the archive of an encrypted repo's version is what a client pulls:
+// the manifest as the client pushed it, byte for byte, and each layer decrypted under its
+// plaintext digest.
+func TestBrowseEncryptedArchive(t *testing.T) {
+	f := newCryptFixture(t, true, false)
+	rr := f.do(http.MethodGet, vaultPath+"/archive", "", admin)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("archive: %d %s", rr.Code, rr.Body)
+	}
+	files := untar(t, rr.Body.Bytes())
+	var layout ocispec.Index
+	must(t, json.Unmarshal(files["index.json"], &layout))
+	top := digest.FromBytes(f.client)
+	if len(layout.Manifests) != 1 || layout.Manifests[0].Digest != top || layout.Manifests[0].Size != int64(len(f.client)) {
+		t.Fatalf("index.json names %+v, want the client's manifest %s", layout.Manifests, top)
+	}
+	if !bytes.Equal(files["blobs/sha256/"+top.Encoded()], f.client) {
+		t.Errorf("the manifest is not the client's: %s", files["blobs/sha256/"+top.Encoded()])
+	}
+	for _, plain := range f.plain {
+		if d := digest.FromBytes(plain); !bytes.Equal(files["blobs/sha256/"+d.Encoded()], plain) {
+			t.Errorf("the layer %s is not its plaintext (%d bytes)", d, len(files["blobs/sha256/"+d.Encoded()]))
+		}
+	}
+	for name, b := range files {
+		if enc, ok := strings.CutPrefix(name, "blobs/sha256/"); ok && digest.FromBytes(b).Encoded() != enc {
+			t.Errorf("%s holds bytes of another digest", name)
+		}
+	}
+
+}
+
+// TestBrowseEncryptedArchiveRefused: a manifest whose client form its row of blob_map does not
+// name is 500; a layer changed in the registry ends the tar short.
+func TestBrowseEncryptedArchiveRefused(t *testing.T) {
+	f := newCryptFixture(t, true, false)
+	vault, err := f.st.GetRepo(context.Background(), "pypi", "vault")
+	must(t, err)
+	rows, err := f.st.ListBlobMap(context.Background(), vault.ID, "secrets")
+	must(t, err)
+	for _, row := range rows {
+		if row.Kind == index.BlobMapManifest {
+			row.ID, row.Plain = 0, digest.FromString("another manifest")
+			must(t, f.st.PutBlobMap(context.Background(), []index.BlobMap{row}))
+		}
+	}
+	if rr := f.do(http.MethodGet, vaultPath+"/archive", "", admin); rr.Code != http.StatusInternalServerError {
+		t.Errorf("a manifest whose client form blob_map does not name: %d, want 500", rr.Code)
+	}
+
+	bad := newCryptFixture(t, true, true)
+	rr := bad.do(http.MethodGet, vaultPath+"/archive", "", admin)
+	tr := tar.NewReader(bytes.NewReader(rr.Body.Bytes()))
+	err = nil
+	for err == nil {
+		if _, err = tr.Next(); err == nil {
+			_, err = io.Copy(io.Discard, io.LimitReader(tr, 1<<20))
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		t.Error("the archive with a changed layer is a whole tar")
 	}
 }
