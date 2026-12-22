@@ -157,8 +157,12 @@ func TestBrowseEncrypted(t *testing.T) {
 	if len(wheel.Entries) != len(wheelEntries) {
 		t.Errorf("the wheel's entries: %+v", wheel)
 	}
+}
 
-	// A registry that answers a range whole: the range is decrypted from the blob's start.
+// TestBrowseEncryptedWholeBlobs: on a registry that answers a range whole, a range of an encrypted
+// layer is decrypted from the blob's start and read past the bytes before it.
+func TestBrowseEncryptedWholeBlobs(t *testing.T) {
+	f := newCryptFixture(t, true, false)
 	b := &browsed{prov: wholeBlobs{f.fake}, name: "pypi/vault/secrets"}
 	d := ocispec.Descriptor{Digest: f.wheelD, Size: int64(len(f.wheel))}
 	rc, err := (&handler{}).openLayer(context.Background(), b, d, &format.BlobKey{Private: f.keys["k2"]}, 100, 50)
