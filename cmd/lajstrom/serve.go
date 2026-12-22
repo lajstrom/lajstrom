@@ -266,7 +266,7 @@ func newServeCmd(a *app) *cobra.Command {
 				Passwords:               authn, LoginLifetime: c.Auth.Login.TokenLifetime, LoginIdle: c.Auth.Login.IdleTimeout,
 				Handoffs: handoffsOf(edge), DPoP: proofs,
 				Registries: registryReport{cfgs: c.Registries, providers: providers, health: health, replica: rep.row.ID},
-				Providers:  providers, MaxManifestSize: c.Server.MaxManifestSize,
+				Providers:  providers, MaxManifestSize: c.Server.MaxManifestSize, Policy: decider,
 				Rules: newRules(c, st, a.log), Verdicter: pipe, PolicyKey: apiPolicyKey(pkey), Locate: locateIn(lookupIn(plugins)),
 				CIPolicies: ciPolicies, RequireReason: c.Auth.RequireReason, SecondAdmin: c.Auth.Approval == config.ApprovalSecondAdmin,
 				Access: accessConfigOf(c)})
