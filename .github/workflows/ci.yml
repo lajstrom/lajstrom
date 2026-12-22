@@ -80,7 +80,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25 # the suite takes 11 to 15 minutes since train 2 (#1290)
+    timeout-minutes: 35 # the suite took 16 to 25 minutes on trains 14 to 19 (Nov-Dec 2026); 25 cut trains 19 and earlier short
     strategy:
       fail-fast: false
       matrix:
@@ -193,7 +193,7 @@ jobs:
           go-version: stable
       - name: Integration tests
         # internal/facade takes 6 to 10 minutes here (#1269), go test's default per package is 10
-        run: go test -race -tags integration -timeout 20m ./...
+        run: go test -race -tags integration -timeout 30m ./...
 
   integration-result:
     name: integration-result
