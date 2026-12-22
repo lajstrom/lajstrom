@@ -1,6 +1,6 @@
 # 0039. Browsing what an artifact holds: its layers, and each file in them
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-22
 - Deciders: gecube
 
