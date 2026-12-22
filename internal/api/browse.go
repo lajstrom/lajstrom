@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1215,7 +1216,9 @@ func (h *handler) walkTOC(ctx context.Context, b *browsed, d ocispec.Descriptor)
 // a tar (oci-layout, index.json, blobs/sha256/…), the blobs as the registry holds them, streamed:
 // the variant's manifest, or in an oci repo the image index with every manifest of it (one with
 // ?platform=), with their configs and layers. index.json names the top manifest with the version
-// as org.opencontainers.image.ref.name. An encrypted layer is 501 for now.
+// as org.opencontainers.image.ref.name. In an encrypted repo the manifest is the client's and its
+// layers are decrypted (clientManifest), each checked to its end: the layout is what a client
+// pulled.
 func (h *handler) getArchive(w http.ResponseWriter, r *http.Request) (int, any, error) {
 	b, err := h.browseVersion(w, r)
 	if err != nil {
@@ -1231,7 +1234,7 @@ func (h *handler) getArchive(w http.ResponseWriter, r *http.Request) (int, any, 
 		return 0, nil, nil
 	}
 	defer done()
-	top := b.top
+	top := manifests[0].desc
 	top.Annotations = map[string]string{ocispec.AnnotationRefName: b.v.Version}
 	layoutIndex, err := json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
 		Manifests: []ocispec.Descriptor{top}})
@@ -1281,61 +1284,138 @@ type rawManifest struct {
 	raw  []byte
 }
 
-// archiveBlobs lists what an archive of b holds: the manifests (the top one, and an index's), and
-// the configs and layers they name, each once, in order. An encrypted layer is 501.
-func (h *handler) archiveBlobs(ctx context.Context, b *browsed) ([]ocispec.Descriptor, []rawManifest, error) {
+// archived is a blob of an archive: desc as the archive names it, stored the digest the registry
+// holds it under, and key what decrypts it, in an encrypted repo.
+type archived struct {
+	desc   ocispec.Descriptor
+	stored digest.Digest
+	key    *format.BlobKey
+}
+
+// archiveBlobs lists what an archive of b holds: the manifests (the top one first, and an
+// index's), and the configs and layers they name, each once, in order. An encrypted repo's
+// manifest is the client's (clientManifest), its layers decrypted under their plaintext digests;
+// an encrypted layer under an image index is 501.
+func (h *handler) archiveBlobs(ctx context.Context, b *browsed) ([]archived, []rawManifest, error) {
 	manifests := []rawManifest{{desc: b.top, raw: b.topRaw}}
 	images := []ocispec.Manifest{b.m}
-	if b.index != nil {
-		images = nil
-		fetched := map[digest.Digest]bool{}
-		for _, m := range b.index.Manifests {
-			if fetched[m.Digest] {
-				continue
-			}
-			fetched[m.Digest] = true
-			raw, err := h.fetchManifest(ctx, b.rr, m, fmt.Sprintf("the manifest %s of the index %s", m.Digest, b.top.Digest))
-			if err != nil {
-				return nil, nil, err
-			}
-			manifests = append(manifests, rawManifest{desc: m, raw: raw})
-			if imageManifest(m.MediaType) {
-				var im ocispec.Manifest
-				if err := json.Unmarshal(raw, &im); err != nil {
-					return nil, nil, fmt.Errorf("api: the manifest %s: %w", m.Digest, err)
-				}
-				images = append(images, im)
-			}
+	var plain map[digest.Digest]archived
+	if b.index == nil && slices.ContainsFunc(b.m.Layers, encrypted) {
+		top, layers, err := h.clientManifest(ctx, b)
+		if err != nil {
+			return nil, nil, err
 		}
+		manifests[0], plain = top, layers
+	}
+	if b.index != nil {
+		more, ims, err := h.indexManifests(ctx, b)
+		if err != nil {
+			return nil, nil, err
+		}
+		manifests, images = append(manifests, more...), ims
 	}
 	seen := map[digest.Digest]bool{}
 	for _, m := range manifests {
 		seen[m.desc.Digest] = true
 	}
-	var blobs []ocispec.Descriptor
+	var blobs []archived
 	for _, im := range images {
 		for _, d := range append([]ocispec.Descriptor{im.Config}, im.Layers...) {
-			if encrypted(d) {
-				return nil, nil, &clientError{msg: fmt.Sprintf("the layer %s is encrypted: an archive of an encrypted repo is not served yet", d.Digest),
-					err: format.ErrUnsupported}
+			a, ok := plain[d.Digest]
+			switch {
+			case ok:
+			case encrypted(d):
+				return nil, nil, &clientError{msg: fmt.Sprintf("the layer %s is encrypted: an archive of an image index of an encrypted repo is not served",
+					d.Digest), err: format.ErrUnsupported}
+			default:
+				a = archived{desc: d, stored: d.Digest}
 			}
-			if !seen[d.Digest] && d.Digest != "" {
-				seen[d.Digest] = true
-				blobs = append(blobs, d)
+			if !seen[a.desc.Digest] && d.Digest != "" {
+				seen[a.desc.Digest] = true
+				blobs = append(blobs, a)
 			}
 		}
 	}
 	return blobs, manifests, nil
 }
 
-// archiveBlob writes the blob d into the archive, as the registry holds it; the empty JSON of an
-// OCI 1.1 config, which a registry need not hold, from its descriptor.
-func (h *handler) archiveBlob(ctx context.Context, tw *tar.Writer, b *browsed, d ocispec.Descriptor) error {
+// indexManifests fetches the manifests of b's image index, each once: their bytes, and the image
+// manifests among them, decoded.
+func (h *handler) indexManifests(ctx context.Context, b *browsed) (manifests []rawManifest, images []ocispec.Manifest, err error) {
+	fetched := map[digest.Digest]bool{}
+	for _, m := range b.index.Manifests {
+		if fetched[m.Digest] {
+			continue
+		}
+		fetched[m.Digest] = true
+		raw, err := h.fetchManifest(ctx, b.rr, m, fmt.Sprintf("the manifest %s of the index %s", m.Digest, b.top.Digest))
+		if err != nil {
+			return nil, nil, err
+		}
+		manifests = append(manifests, rawManifest{desc: m, raw: raw})
+		if imageManifest(m.MediaType) {
+			var im ocispec.Manifest
+			if err := json.Unmarshal(raw, &im); err != nil {
+				return nil, nil, fmt.Errorf("api: the manifest %s: %w", m.Digest, err)
+			}
+			images = append(images, im)
+		}
+	}
+	return manifests, images, nil
+}
+
+// clientManifest is the manifest of an encrypted repo's version as the client pushed it
+// (profile.DecryptManifest, as /v2 answers it): its encrypted layers' plaintext digests from their
+// keys, its subject's from blob_map; checked against the manifest's row of blob_map when it has
+// one. layers are its encrypted layers by their stored digest, named by their plaintext.
+func (h *handler) clientManifest(ctx context.Context, b *browsed) (rawManifest, map[digest.Digest]archived, error) {
+	layers := map[digest.Digest]archived{}
+	for _, d := range b.m.Layers {
+		if !encrypted(d) {
+			continue
+		}
+		key, err := h.layerKey(ctx, b, d)
+		if err != nil {
+			return rawManifest{}, nil, err
+		}
+		layers[d.Digest] = archived{desc: ocispec.Descriptor{MediaType: strings.TrimSuffix(d.MediaType, profile.EncryptedSuffix),
+			Digest: key.Private.Digest, Size: d.Size}, stored: d.Digest, key: key}
+	}
+	st := h.repos.Index
+	var subjectPlain digest.Digest
+	if _, subject, err := profile.EncryptedLayers(b.topRaw); err == nil && subject != "" {
+		if row, err := st.GetBlobMap(ctx, b.repo.ID, b.pkg.NameOCI, subject); err == nil && row.Kind == index.BlobMapManifest {
+			subjectPlain = row.Plain
+		}
+	}
+	raw, err := profile.DecryptManifest(b.topRaw, func(d digest.Digest) (digest.Digest, bool) {
+		a, ok := layers[d]
+		return a.desc.Digest, ok
+	}, subjectPlain)
+	if err != nil {
+		return rawManifest{}, nil, fmt.Errorf("api: the client's form of the manifest %s: %w", b.top.Digest, err)
+	}
+	desc := ocispec.Descriptor{MediaType: b.top.MediaType, Digest: digest.FromBytes(raw), Size: int64(len(raw))}
+	row, err := st.GetBlobMap(ctx, b.repo.ID, b.pkg.NameOCI, b.top.Digest)
+	switch {
+	case err == nil && row.Kind == index.BlobMapManifest && row.Plain != desc.Digest:
+		return rawManifest{}, nil, fmt.Errorf("api: the client's form of the manifest %s is %s, its row of blob_map says %s", b.top.Digest, desc.Digest, row.Plain)
+	case err != nil && !errors.Is(err, index.ErrNotFound):
+		return rawManifest{}, nil, err
+	}
+	return rawManifest{desc: desc, raw: raw}, layers, nil
+}
+
+// archiveBlob writes the blob a into the archive: as the registry holds it, or decrypted with its
+// key, read to its end so that its HMAC and digest are checked; the empty JSON of an OCI 1.1
+// config, which a registry need not hold, from its descriptor.
+func (h *handler) archiveBlob(ctx context.Context, tw *tar.Writer, b *browsed, a archived) error {
+	d := a.desc
 	name := "blobs/" + d.Digest.Algorithm().String() + "/" + d.Digest.Encoded()
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: d.Size, Typeflag: tar.TypeReg}); err != nil {
 		return err
 	}
-	blob, err := b.prov.OpenBlob(ctx, b.name, d.Digest, "", false)
+	rc, err := h.openLayer(ctx, b, ocispec.Descriptor{Digest: a.stored, Size: d.Size}, a.key, 0, -1)
 	if errors.Is(err, provider.ErrNotFound) && d.Digest == ocispec.DescriptorEmptyJSON.Digest {
 		_, err = tw.Write(ocispec.DescriptorEmptyJSON.Data)
 		return err
@@ -1343,8 +1423,8 @@ func (h *handler) archiveBlob(ctx context.Context, tw *tar.Writer, b *browsed, d
 	if err != nil {
 		return fmt.Errorf("the blob %s: %w", d.Digest, err)
 	}
-	defer func() { _ = blob.Body.Close() }()
-	n, err := io.Copy(tw, io.LimitReader(blob.Body, d.Size))
+	defer func() { _ = rc.Close() }()
+	n, err := io.Copy(tw, io.LimitReader(rc, d.Size))
 	if err == nil && n != d.Size {
 		err = fmt.Errorf("the blob %s: %d bytes, the manifest says %d", d.Digest, n, d.Size)
 	}

@@ -932,7 +932,9 @@ curl -sOJ "$LAJSTROM/api/v1/repos/oci/apps/packages/web/versions/1.4.0/layers/sh
   digest, as a download does. Their tables of contents stay in the replica's memory
   (`browse.memory`, least recently used out first) and never go into `layer_tocs`. A server
   without the master key answers them `501`, and lists them with `archive: null`. `…/archive`
-  of an encrypted repo is `501` for now.
+  of an encrypted repo is what a client pulls: the manifest as the client pushed it, its layers
+  decrypted under their plaintext digests and checked to their end (an image index of one is
+  `501`).
 - **What is not read as an archive:** nested archives (a jar inside a layer, the `data.tar` of a
   `.deb`), `ar` and `cpio`. Their layers are listed with `archive: null` and served whole.
 
