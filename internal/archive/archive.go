@@ -103,6 +103,9 @@ type Entry struct {
 	// Offset is where the entry's data starts in the uncompressed stream; in a zip, which is not
 	// compressed as a whole, where its local header is in the layer.
 	Offset int64
+	// Sparse marks a tar entry stored sparse (GNU): its bytes in the stream are not its data, which
+	// only a walk gives.
+	Sparse bool `json:",omitempty"`
 }
 
 // Limits bound one pass over a layer (configuration.md, browse). A field of 0 takes its default.
@@ -178,8 +181,21 @@ func (c *counter) Read(p []byte) (int, error) {
 // the walk without an error; any other error of fn ends it with that error. A limit reached is a
 // *LimitError, after fn has seen every entry before it.
 func Walk(ctx context.Context, r io.Reader, kind Kind, size int64, lim Limits, fn func(Entry, io.Reader) error) error {
+	return WalkCheckpoints(ctx, r, kind, size, lim, nil, fn)
+}
+
+// WalkCheckpoints is Walk, telling onCheckpoint, when not nil, the layer's checkpoints as the pass
+// meets them (DecompressFrom).
+func WalkCheckpoints(ctx context.Context, r io.Reader, kind Kind, size int64, lim Limits, onCheckpoint func(Checkpoint),
+	fn func(Entry, io.Reader) error) error {
 	lim = lim.withDefaults()
-	plain, done, err := Decompress(r, kind)
+	decompress := Decompress
+	if onCheckpoint != nil {
+		decompress = func(r io.Reader, kind Kind) (io.Reader, func(), error) {
+			return DecompressFrom(r, kind, Checkpoint{}, onCheckpoint)
+		}
+	}
+	plain, done, err := decompress(r, kind)
 	if err != nil {
 		return err
 	}
@@ -273,6 +289,14 @@ func entryOf(h *tar.Header, i int, off int64) Entry {
 		e.Type = TypeFifo
 	default:
 		e.Type = TypeOther
+	}
+	if h.Typeflag == tar.TypeGNUSparse {
+		e.Sparse = true
+	}
+	for k := range h.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			e.Sparse = true
+		}
 	}
 	switch base := path.Base(strings.TrimSuffix(h.Name, "/")); {
 	case base == ".wh..wh..opq":
