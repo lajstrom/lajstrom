@@ -821,6 +821,155 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/tree:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: listTree
+      summary: >-
+        A page of the merged view of an image (read, then the policy as a download, surface browse; #1446): each path it shows, by name, with the layer it comes from.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
+          schema: {type: string}
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - name: prefix
+          in: query
+          description: Only the names that start with it.
+          schema: {type: string}
+      responses:
+        "200":
+          description: The page.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TreeList"}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/tree/file:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: getTreeFile
+      summary: >-
+        The bytes of a path as the image shows it, from the layer that holds it there (read, then the policy as a download, surface browse; #1446).
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
+          schema: {type: string}
+        - name: path
+          in: query
+          required: true
+          description: The path as the image shows it.
+          schema: {type: string}
+      responses:
+        "200":
+          description: The file's bytes, as an attachment.
+          headers:
+            Lajstrom-Layer:
+              description: The digest of the layer the bytes come from.
+              schema: {type: string}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/hidden:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: listHidden
+      summary: >-
+        A page of what the layers of an image hold that its merged view does not show (read, then the policy as a download, surface browse; #1446): each path with the layer that hides it and how.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: platform
+          in: query
+          description: "In an oci repo, the manifest of an image index: os/arch[/variant]."
+          schema: {type: string}
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+      responses:
+        "200":
+          description: The page.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HiddenList"}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
   /api/v1/repos/{format}/{repo}/versions:delete:
     parameters:
       - $ref: "#/components/parameters/format"
@@ -4118,6 +4267,47 @@ components:
         gid: {type: integer}
         linkTarget: {type: string}
         whiteout: {type: string, enum: [file, opaque]}
+    TreeList:
+      description: A page of the merged view of an image (#1446).
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items: {$ref: "#/components/schemas/TreeEntry"}
+        next: {type: string}
+        truncated: {type: string, description: "The browse limit a pass over a layer reached; the view is of what was read."}
+    TreeEntry:
+      description: A path of the merged view, the layer it comes from and its entry there.
+      allOf:
+        - {$ref: "#/components/schemas/LayerFile"}
+        - type: object
+          required: [name, layer]
+          properties:
+            name: {type: string, description: "The path as the image shows it."}
+            layer: {type: integer}
+    HiddenList:
+      description: A page of what the layers of an image hold that its merged view hides (#1446).
+      type: object
+      required: [hidden]
+      properties:
+        hidden:
+          type: array
+          items: {$ref: "#/components/schemas/HiddenEntry"}
+        next: {type: string}
+        truncated: {type: string}
+    HiddenEntry:
+      description: A path of a layer that the merged view hides.
+      type: object
+      required: [path, layer, hiddenBy, how, entry, type, size]
+      properties:
+        path: {type: string}
+        layer: {type: integer, description: "The layer that holds it."}
+        hiddenBy: {type: integer, description: "The layer that hides it."}
+        how: {type: string, enum: [whiteout, opaque, replaced]}
+        entry: {type: integer, description: "Its index in its layer: ?entry= of …/layers/{digest}/file."}
+        type: {type: string}
+        size: {type: integer, format: int64}
     ManifestList:
       description: The manifests of a version's variants, read from the registry.
       type: object

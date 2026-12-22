@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -54,7 +55,7 @@ func newImageFixture(t *testing.T) *imageFixture {
 	}
 	for _, l := range [][]tarEntry{
 		{{h: tarHeader("etc/app.conf"), data: "port=80\n"}, {h: tarHeader("app/.env"), data: "TOKEN=secret\n"}, {h: tarHeader("app/main"), data: "ELF"}},
-		{{h: tarHeader("app/.wh..env")}, {h: tarHeader("etc/app.conf"), data: "port=8080\n"}},
+		{{h: tarHeader("app/.wh..env")}, {h: tarHeader("etc/app.conf"), data: "port=8080\n"}, {h: tarHeader("app/main"), data: "ELF2"}},
 	} {
 		f.layers = append(f.layers, push(ocispec.MediaTypeImageLayerGzip, gzipTar(t, l)))
 	}
@@ -96,7 +97,7 @@ func TestBrowseImage(t *testing.T) {
 	}
 	var e EntryList
 	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/layers/"+f.layers[1].Digest.String()+"/entries", "", admin), http.StatusOK, &e)
-	if len(e.Entries) != 2 || e.Entries[0].Whiteout != "file" || e.Entries[0].Path != "app/.wh..env" {
+	if len(e.Entries) != 3 || e.Entries[0].Whiteout != "file" || e.Entries[0].Path != "app/.wh..env" {
 		t.Errorf("the second layer's entries: %+v", e.Entries)
 	}
 	rr := f.do(http.MethodGet, imagePath+"1.4.0/layers/"+f.layers[0].Digest.String()+"/file?path=app/.env", "", admin)
@@ -127,4 +128,70 @@ func TestBrowseImageIndex(t *testing.T) {
 		}
 	}
 	wantError(t, f.do(http.MethodGet, imagePath+"multi/layers?platform=windows/amd64", "", admin), http.StatusNotFound, codeNotFound)
+}
+
+// TestBrowseTree: the merged view of the image: each path it shows with the layer it comes from,
+// a page at a time, by ?prefix=; a file as the image shows it, from the layer that holds it; a
+// deleted one 404.
+func TestBrowseTree(t *testing.T) {
+	f := newImageFixture(t)
+	var tree TreeList
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/tree", "", admin), http.StatusOK, &tree)
+	got := []string{}
+	for _, e := range tree.Entries {
+		got = append(got, e.Name+"@"+strconv.Itoa(e.Layer))
+	}
+	if strings.Join(got, " ") != "app/main@1 etc/app.conf@1" || tree.Truncated != "" {
+		t.Errorf("tree: %v, truncated %q", got, tree.Truncated)
+	}
+	var p1, p2 TreeList
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/tree?limit=1", "", admin), http.StatusOK, &p1)
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/tree?limit=1&cursor="+p1.Next, "", admin), http.StatusOK, &p2)
+	if len(p1.Entries) != 1 || p1.Next == "" || len(p2.Entries) != 1 || p2.Entries[0].Name != "etc/app.conf" || p2.Next != "" {
+		t.Errorf("pages of 1: %+v, %+v", p1, p2)
+	}
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/tree?prefix=etc/", "", admin), http.StatusOK, &tree)
+	if len(tree.Entries) != 1 || tree.Entries[0].Name != "etc/app.conf" {
+		t.Errorf("prefix etc/: %+v", tree.Entries)
+	}
+
+	rr := f.do(http.MethodGet, imagePath+"1.4.0/tree/file?path=/etc/app.conf", "", admin)
+	if rr.Code != http.StatusOK || rr.Body.String() != "port=8080\n" || rr.Header().Get("Lajstrom-Layer") != f.layers[1].Digest.String() {
+		t.Errorf("etc/app.conf as the image shows it: %d %q from %s", rr.Code, rr.Body, rr.Header().Get("Lajstrom-Layer"))
+	}
+	wantError(t, f.do(http.MethodGet, imagePath+"1.4.0/tree/file?path=app/.env", "", admin), http.StatusNotFound, codeNotFound, "hidden")
+	wantError(t, f.do(http.MethodGet, imagePath+"1.4.0/tree/file", "", admin), http.StatusBadRequest, codeInvalid)
+}
+
+// TestBrowseHidden: what the image's layers hold that its merged view hides, each with the layer
+// that hides it, how, and its entry in its layer; a page at a time; per platform of an index.
+func TestBrowseHidden(t *testing.T) {
+	f := newImageFixture(t)
+	var h HiddenList
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/hidden", "", admin), http.StatusOK, &h)
+	wantJSON(t, "hidden", h, `{"hidden": [
+		{"path": "app/.env", "layer": 0, "hiddenBy": 1, "how": "whiteout", "entry": 1, "type": "file", "size": 13},
+		{"path": "app/main", "layer": 0, "hiddenBy": 1, "how": "replaced", "entry": 2, "type": "file", "size": 3},
+		{"path": "etc/app.conf", "layer": 0, "hiddenBy": 1, "how": "replaced", "entry": 0, "type": "file", "size": 8}]}`)
+	var paged []string
+	next := ""
+	for i := 0; i < 5; i++ {
+		var p HiddenList
+		decodeJSON(t, f.do(http.MethodGet, imagePath+"1.4.0/hidden?limit=1"+next, "", admin), http.StatusOK, &p)
+		for _, x := range p.Hidden {
+			paged = append(paged, x.Path)
+		}
+		if p.Next == "" {
+			break
+		}
+		next = "&cursor=" + p.Next
+	}
+	if strings.Join(paged, " ") != "app/.env app/main etc/app.conf" {
+		t.Errorf("hidden in pages of 1: %v", paged)
+	}
+	wantError(t, f.do(http.MethodGet, imagePath+"multi/hidden", "", admin), http.StatusBadRequest, codeInvalid, "linux/amd64")
+	decodeJSON(t, f.do(http.MethodGet, imagePath+"multi/hidden?platform=linux/amd64", "", admin), http.StatusOK, &h)
+	if len(h.Hidden) != 3 {
+		t.Errorf("hidden of linux/amd64: %+v", h.Hidden)
+	}
 }
