@@ -21,6 +21,7 @@ type Config struct {
 	Auth        Auth        `yaml:"auth"`
 	Keys        Keys        `yaml:"keys"`
 	Attachments Attachments `yaml:"attachments"`
+	Browse      Browse      `yaml:"browse"`
 	Webhooks    Webhooks    `yaml:"webhooks"`
 	Policy      Policy      `yaml:"policy"`
 	Repos       []Repo      `yaml:"repos"`

@@ -691,6 +691,11 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "501": {$ref: "#/components/responses/Unavailable"}
         "503":
           description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
@@ -741,6 +746,11 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
           description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -810,6 +820,11 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "501": {$ref: "#/components/responses/Unavailable"}
         "503":
           description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
@@ -862,6 +877,11 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
           description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -918,6 +938,11 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "501": {$ref: "#/components/responses/Unavailable"}
         "503":
           description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
@@ -961,6 +986,11 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
           description: A layer is not an archive Lajstrom reads; for a file, the path is a symlink, a directory or a device in the image; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: More passes over layers than browse.passes allows at once, or a second one of the principal; with Retry-After; code UNAVAILABLE.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}

@@ -568,13 +568,52 @@ func (d *Decider) Refuse(ctx context.Context, surface string, err *DeniedError, 
 	}
 }
 
-// The audit actions of policy (docs/spec/rbac.md §5).
+// Overridden appends the audit row browse.override of a browsing route answered despite err, to a
+// caller with manage on the repo (docs/spec/policy.md §6.7): the subject, the digest, and details
+// with the verdict's effect and reason and what the route read (extra).
+func (d *Decider) Overridden(ctx context.Context, err *DeniedError, principal auth.Principal, extra map[string]any) {
+	if d == nil || err == nil {
+		return
+	}
+	s, v := err.Subject, err.Verdict
+	details := map[string]any{"effect": v.Effect, "reason": v.Reason}
+	if v.Effect == EffectQuarantine && !v.Lifts.IsZero() {
+		details["lifts"] = v.Lifts.UTC().Format(time.RFC3339)
+	}
+	for k, x := range extra {
+		details[k] = x
+	}
+	ev := index.AuditEvent{At: d.o.Now(), Principal: principal.String(), Action: ActionBrowseOverride,
+		Repo: s.Repo.Format + "/" + s.Repo.Name, Subject: s.String(), Digest: s.Digest}
+	if d.o.Origin != nil {
+		addr, id := d.o.Origin(ctx)
+		ev.IP = addr
+		if id != "" {
+			details["requestId"] = id
+		}
+	}
+	ev.Details, _ = json.Marshal(details) // strings and integers always marshal
+	var werr error
+	if d.o.Audit != nil {
+		werr = d.o.Audit.Write(ctx, ev)
+	} else {
+		werr = d.o.Index.AppendAudit(context.WithoutCancel(ctx), &ev)
+	}
+	if werr != nil {
+		d.o.Log.ErrorContext(ctx, "policy: audit row of a browse override not written", "repo", ev.Repo, "subject", ev.Subject,
+			"error", werr.Error())
+	}
+}
+
+// The audit actions of policy (docs/spec/rbac.md §5). ActionBrowseOverride is a browsing route
+// answered to a caller with manage despite a verdict (docs/spec/policy.md §6.7).
 const (
-	ActionRefuse        = "policy.refuse"
-	ActionRuleCreate    = "policy.rule.create"
-	ActionRuleDelete    = "policy.rule.delete"
-	ActionVerdictCreate = "policy.verdict.create"
-	ActionVerdictDelete = "policy.verdict.delete"
+	ActionBrowseOverride = "browse.override"
+	ActionRefuse         = "policy.refuse"
+	ActionRuleCreate     = "policy.rule.create"
+	ActionRuleDelete     = "policy.rule.delete"
+	ActionVerdictCreate  = "policy.verdict.create"
+	ActionVerdictDelete  = "policy.verdict.delete"
 )
 
 // The surfaces of a refusal (docs/spec/policy.md §6.6).
