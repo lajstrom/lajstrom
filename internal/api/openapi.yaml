@@ -689,6 +689,122 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}/entries:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+      - name: digest
+        in: path
+        required: true
+        description: The digest of a layer of the manifest.
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: listEntries
+      summary: >-
+        A page of an archive layer's entries as the archive stores them (read, then the policy as
+        a download, surface browse; #1446), read in one pass over the layer; a pass that reaches a
+        browse limit answers what it read, truncated.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+      responses:
+        "200":
+          description: The page.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EntryList"}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/repos/{format}/{repo}/packages/{name}/versions/{version}/layers/{digest}/file:
+    parameters:
+      - $ref: "#/components/parameters/format"
+      - $ref: "#/components/parameters/repo"
+      - $ref: "#/components/parameters/package"
+      - name: version
+        in: path
+        required: true
+        schema: {type: string}
+      - name: digest
+        in: path
+        required: true
+        description: The digest of a layer of the manifest.
+        schema: {type: string}
+    get:
+      tags: [repos]
+      operationId: getLayerFile
+      summary: >-
+        One entry's bytes as the layer holds it (read, then the policy as a download, surface
+        browse; #1446): ?path= names the last entry of that path, ?entry= one by its index; a
+        hardlink serves its target.
+      parameters:
+        - name: variant
+          in: query
+          description: The variant; required when the version has more than one.
+          schema: {type: string}
+        - name: path
+          in: query
+          description: The entry's path, exactly as the archive stores it; give this or entry.
+          schema: {type: string}
+        - name: entry
+          in: query
+          description: The entry's index in the layer; give this or path.
+          schema: {type: integer, minimum: 0}
+      responses:
+        "200":
+          description: The entry's bytes, as an attachment.
+          headers:
+            Lajstrom-Layer:
+              description: The layer's digest.
+              schema: {type: string}
+            Lajstrom-Entry:
+              description: The index of the entry asked for.
+              schema: {type: string}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: The layer is not an archive Lajstrom reads, or not one of its kind; for a file, the entry is a symlink, a directory or a device; code CONFLICT.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501": {$ref: "#/components/responses/Unavailable"}
+        "503":
+          description: The registry did not answer, or its circuit breaker is open; code UNAVAILABLE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "422":
+          description: The pass over the layer reached a browse limit before the entry; code INVALID.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
   /api/v1/repos/{format}/{repo}/versions:delete:
     parameters:
       - $ref: "#/components/parameters/format"
@@ -3947,6 +4063,31 @@ components:
           description: The kind Lajstrom reads the layer as; null for a blob served whole only.
           type: [string, "null"]
           enum: [tar, tar+gzip, tar+zstd, null]
+    EntryList:
+      description: A page of an archive layer's entries (#1446).
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items: {$ref: "#/components/schemas/LayerFile"}
+        next: {type: string, description: "The cursor of the next page; absent on the last."}
+        truncated: {type: string, description: "The browse limit the pass reached (maxUnpacked, maxRatio, maxEntries, maxHeader); the page has no next then."}
+    LayerFile:
+      description: One entry of an archive layer, as the archive stores it.
+      type: object
+      required: [index, path, type, size, mode, mtime, uid, gid]
+      properties:
+        index: {type: integer}
+        path: {type: string, description: "As stored: never cleaned."}
+        type: {type: string, enum: [file, dir, symlink, hardlink, char, block, fifo, other]}
+        size: {type: integer, format: int64}
+        mode: {type: integer, format: int64}
+        mtime: {type: string, format: date-time}
+        uid: {type: integer}
+        gid: {type: integer}
+        linkTarget: {type: string}
+        whiteout: {type: string, enum: [file, opaque]}
     ManifestList:
       description: The manifests of a version's variants, read from the registry.
       type: object
