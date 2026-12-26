@@ -57,7 +57,8 @@ The suite runs on tables made a moment ago, which have no statistics, so it sees
 that the planner guesses. A database that speaks the Postgres protocol may fail on the plan that
 statistics lead to; `TestWebhookClaimAnalyzed` ([internal/index/postgres](../internal/index/postgres))
 claims webhook deliveries after an `ANALYZE`, with the outbox idle, with one delivery and with a
-backlog.
+backlog. `TestDeleteEmptyPackagesJoins` deletes the empty packages with each join method of the
+planner in turn, the others switched off for its role.
 
 ## Integration
 
