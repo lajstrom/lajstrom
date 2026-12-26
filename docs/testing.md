@@ -53,6 +53,12 @@ does not reach the server connection that runs a statement. There,
 must create and drop databases, and the pooler must route every database name to the server
 (PgBouncer: `* = host=…`) and let in the roles the tests create (PgBouncer: `auth_user`).
 
+The suite runs on tables made a moment ago, which have no statistics, so it sees only the plans
+that the planner guesses. A database that speaks the Postgres protocol may fail on the plan that
+statistics lead to; `TestWebhookClaimAnalyzed` ([internal/index/postgres](../internal/index/postgres))
+claims webhook deliveries after an `ANALYZE`, with the outbox idle, with one delivery and with a
+backlog.
+
 ## Integration
 
 Tests behind `//go:build integration`, against a real registry: the provider, the facade,
