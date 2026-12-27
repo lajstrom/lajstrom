@@ -263,9 +263,9 @@ under one condition, with one recommendation, both measured below:
    since #616 (below), but each waits for the other's migrations and runs some of its own
    twice, and once, before #616, a `COMMIT` waited six minutes among them.
 
-The cell `integration (zot-yugabyte)` of the YugabyteDB workflow (#624) runs the index's
-integration tests that way: nightly, on demand, and on pull requests that change
-`internal/index`. A failure there blocks no merge; it is a finding to look at.
+The cells `integration (zot-yugabyte 1/2)` and `2/2` of the YugabyteDB workflow (#624) run the
+index's integration tests that way, half of them each: nightly, on demand, and on pull requests
+that change `internal/index`. A failure there blocks no merge; it is a finding to look at.
 
 YugabyteDB 2026.1.3.0 (YSQL on PostgreSQL 15.12), one node started by `yugabyted` with its
 defaults: transactions are read committed (`yugabyted` turns `yb_enable_read_committed_isolation`
