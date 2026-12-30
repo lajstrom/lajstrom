@@ -15,7 +15,17 @@
 #   - v1.1.0 deleted through DELETE /api/v1/repos/go/<repo>/packages/example.test%2Fgreet/versions/v1.1.0:
 #     @v/list and go list -m example.test/greet@latest then have v1.0.0;
 #   - reindex: the repo deleted with ?force=true (the registry keeps the manifests), made again
-#     empty, POST …/reindex: @v/list, the .mod and the zip are the same bytes as before.
+#     empty, POST …/reindex: @v/list, the .mod and the zip are the same bytes as before;
+#   - a proxy repo golang-<run> of the upstream $GO_E2E_UPSTREAM of the server's configuration
+#     (golang; run.sh configures it as https://proxy.golang.org/): go get, go run and go mod verify
+#     of rsc.io/quote and github.com/BurntSushi/toml with the proxy as the only GOPROXY, and again
+#     from another empty module cache, with no zip fetched (audit rows proxy.fetch);
+#   - a group all-<run> of the repo and the proxy: a program of a private and a public module, and
+#     rsc.io/sampler published through the group, which hides the upstream's versions;
+#   - a quarantine of a year on the proxy: golang.org/x/text@latest is an older version, and the go
+#     command prints until when the newest is quarantined.
+#
+# GO_E2E_UPSTREAM= (empty) leaves the last three out, for a server without a go upstream.
 #
 #   test/e2e/go.sh [<base url> [<repo>]]     default: http://localhost:8080 e2e-<run>
 #
@@ -24,9 +34,10 @@
 # LAJSTROM_E2E_PASSWORD must be an admin (run.sh makes one; lib.sh, e2e_credentials). It needs
 # curl, jq, git, zip, openssl and docker: the image $GO_E2E_IMAGE (default golang 1.27.5 of Docker Hub,
 # pinned by digest) and $GO_E2E_NGINX_IMAGE (default the nginx of the dev stack, pinned by digest),
-# the TLS edge: the go command sends no credentials over http. The containers use --network host,
-# which reaches the base URL on Linux and under OrbStack, and the edge listens on a free port of
-# 127.0.0.1 there, lajstrom.test in the clients' /etc/hosts. It prints one line per step and exits
+# the TLS edge: the go command sends no credentials over http. The edge is two containers with a
+# socket between them: one on --network host, which reaches the base URL on Linux and under
+# OrbStack, and a door without a network, whose loopback the clients share: they reach the server
+# and nothing else. It prints one line per step and exits
 # non-zero at the first failure, naming the assertion or the command (lib.sh). make e2e runs it
 # (test/e2e/run.sh).
 #
@@ -46,16 +57,21 @@ done
 image="${GO_E2E_IMAGE:-golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a}"
 nginx_image="${GO_E2E_NGINX_IMAGE:-nginx:1.30.6-alpine@sha256:583b7f2fce1cdb8da5ad5c39ebd3c33b98b87d493190e548bdee1fa8c619c311}"
 backend="${GO_E2E_REGISTRY:-local}"
-upstream="${base#*://}" # host:port of the base URL, which the edge proxies to
+upstream="${GO_E2E_UPSTREAM-golang}"
+server="${base#*://}" # host:port of the base URL, which the edge proxies to
 
 work="$(mktemp -d)"
+proxy="golang-$run"
+group="all-$run"
 edge="lajstrom-e2e-go-edge-$run"
-created="" # set once the repo is created, for the cleanup
+door="lajstrom-e2e-go-door-$run"
+created=() # the repos created, the last first, for the cleanup
 cleanup() {
-	docker rm -f "$edge" >/dev/null 2>&1 || true
-	if [ -n "$created" ]; then
-		curl -sS -o /dev/null -K "$E2E_CURLRC" -X DELETE "$base/api/v1/repos/go/$repo?force=true" || true
-	fi
+	docker rm -f "$door" "$edge" >/dev/null 2>&1 || true
+	docker volume rm -f "$edge" >/dev/null 2>&1 || true
+	for r in ${created[@]+"${created[@]}"}; do
+		curl -sS -o /dev/null -K "$E2E_CURLRC" -X DELETE "$base/api/v1/repos/go/$r?force=true" || true
+	done
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -109,21 +125,42 @@ archive() {
 	zip -q -d "$4" '*/' >/dev/null
 }
 
-# gocmd HOME LOG ARGS...: go ARGS in $work/client/app in a container whose GOPROXY is the repo
-# behind the edge and nothing else; its home is $work/client/HOME.
+# gocmd REPO HOME LOG ARGS...: go ARGS in $work/client/app in a container without a network but
+# the door, whose GOPROXY is REPO and nothing else; its home is $work/client/HOME.
 gocmd() {
-	local home="$1" log="$2"
-	shift 2
-	docker run --rm --network host --add-host lajstrom.test:127.0.0.1 --user "$(id -u):$(id -g)" \
+	local goproxy="https://lajstrom.test/go/$1" home="$2" log="$3"
+	shift 3
+	docker run --rm --network "container:$door" --user "$(id -u):$(id -g)" \
 		-e HOME="/w/$home" -e GOPATH="/w/$home/go" -e GOCACHE=/w/cache -e SSL_CERT_FILE=/w/edge.pem \
-		-e GOPROXY="https://lajstrom.test:$tls/go/$repo" -e GONOSUMDB='example.test/*' -e GOTOOLCHAIN=local -e GOFLAGS=-modcacherw \
+		-e GOPROXY="$goproxy" -e GONOSUMDB="$nosumdb" -e GOTOOLCHAIN=local -e GOFLAGS=-modcacherw \
 		-v "$work/client:/w" -w /w/app "$image" go "$@" >"$work/$log" 2>&1
+}
+nosumdb='example.test/*'
+
+# want LOG WHAT ARGS...: gocmd ARGS, which must pass; its output is $work/LOG.
+want() {
+	local log="$1" what="$2"
+	shift 2
+	gocmd "$1" "$2" "$log" "${@:3}" || { cat "$work/$log" >&2; fail "$what"; }
+}
+
+# app IMPORT EXPRESSION...: $work/client/app is a program of those imports that prints the
+# expressions on a line, with nothing in its go.mod.
+app() {
+	rm -f "$work/client/app/go.sum"
+	printf 'module example.test/app\n\ngo 1.25\n' >"$work/client/app/go.mod"
+	{
+		printf 'package main\n\nimport (\n\t"fmt"\n\n'
+		while [ "$1" != -- ]; do printf '\t"%s"\n' "$1"; shift; done
+		shift
+		printf ')\n\nfunc main() { fmt.Println(%s) }\n' "$1"
+	} >"$work/client/app/main.go"
 }
 
 # G-01: the repo and the modules.
 api POST repos "{\"format\":\"go\",\"name\":\"$repo\",\"registry\":\"$backend\"}"
 expect "POST /api/v1/repos go/$repo ($(cat "$work/body"))" 201 "$status"
-created=1
+created=("$repo")
 for v in v1.0.0 v1.1.0 v1.2.0-rc.1; do
 	module greet example.test/greet greet "$v"
 	put "example.test/greet/@v/$v.zip" "$work/greet-$v.zip"
@@ -166,51 +203,72 @@ get example.test/greet/@v/v1.1.0.zip "$work/zip.before"
 cmp "$work/greet-v1.1.0.zip" "$work/zip.before" || fail "the zip of v1.1.0 is not the one published"
 ok "GET @v/list, @latest (v1.1.0), .info, .mod and the zip of example.test/greet, and @v/list of example.test/Words, !words in a URL"
 
-# G-03: the TLS edge, and a deploy token of the repo with read in the client's .netrc.
-tls="$(free_port)" || fail "no free port for the TLS edge"
+# G-03: the TLS door, and a deploy token of the repo with read in the client's .netrc.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=lajstrom.test -addext subjectAltName=DNS:lajstrom.test \
-	-keyout "$work/edge/key.pem" -out "$work/edge/cert.pem" >/dev/null 2>&1 || fail "openssl: the certificate of the edge"
+	-keyout "$work/edge/key.pem" -out "$work/edge/cert.pem" >/dev/null 2>&1 || fail "openssl: the certificate of the door"
 cp "$work/edge/cert.pem" "$work/client/edge.pem"
-cat >"$work/edge/nginx.conf" <<CONF
+cat >"$work/edge/edge.conf" <<CONF
 events {}
 http {
   server {
-    listen 127.0.0.1:$tls ssl;
-    ssl_certificate /etc/nginx/edge/cert.pem;
-    ssl_certificate_key /etc/nginx/edge/key.pem;
+    listen unix:/run/edge/edge.sock;
     client_max_body_size 0;
     location / {
-      proxy_pass http://$upstream;
+      proxy_pass http://$server;
       proxy_set_header Host \$http_host;
       proxy_http_version 1.1;
       proxy_buffering off;
+      proxy_read_timeout 300s;
     }
   }
 }
 CONF
-docker run -d --name "$edge" --network host -v "$work/edge:/etc/nginx/edge:ro" "$nginx_image" \
-	nginx -c /etc/nginx/edge/nginx.conf -g 'daemon off;' >/dev/null
+cat >"$work/edge/door.conf" <<CONF
+events {}
+http {
+  server {
+    listen 127.0.0.1:443 ssl;
+    ssl_certificate /etc/nginx/edge/cert.pem;
+    ssl_certificate_key /etc/nginx/edge/key.pem;
+    location / {
+      proxy_pass http://unix:/run/edge/edge.sock:;
+      proxy_set_header Host \$http_host;
+      proxy_http_version 1.1;
+      proxy_buffering off;
+      proxy_read_timeout 300s;
+    }
+  }
+}
+CONF
+docker volume create "$edge" >/dev/null
+docker run -d --name "$edge" --network host -v "$work/edge:/etc/nginx/edge:ro" -v "$edge:/run/edge" "$nginx_image" \
+	nginx -c /etc/nginx/edge/edge.conf -g 'daemon off;' >/dev/null
+docker run -d --name "$door" --network none --add-host lajstrom.test:127.0.0.1 -v "$work/edge:/etc/nginx/edge:ro" -v "$edge:/run/edge" \
+	"$nginx_image" nginx -c /etc/nginx/edge/door.conf -g 'daemon off;' >/dev/null
 for _ in $(seq 1 50); do
-	curl -sS -o /dev/null --cacert "$work/edge/cert.pem" --resolve "lajstrom.test:$tls:127.0.0.1" "https://lajstrom.test:$tls/-/healthz" 2>/dev/null && break
+	docker exec "$door" wget -q --no-check-certificate -O /dev/null https://lajstrom.test/-/healthz 2>/dev/null && break
 	sleep 0.2
 done
-api POST "repos/go/$repo/deploy-tokens" '{"name": "go clients", "scopes": ["read"]}'
-expect "POST deploy-tokens ($(jq -c 'del(.secret)' "$work/body"))" 201 "$status"
-(umask 077 && printf 'machine lajstrom.test:%s login deploy password %s\n' "$tls" "$(jq -r .secret "$work/body")" >"$work/client/home/.netrc")
-rm -f "$work/body"
-ok "the TLS edge at lajstrom.test:$tls, a deploy token of go/$repo with read in .netrc"
+# netrc REPO HOME: a deploy token of REPO with read is what $work/client/HOME/.netrc has.
+netrc() {
+	mkdir -p "$work/client/$2"
+	api POST "repos/go/$1/deploy-tokens" '{"name": "go clients", "scopes": ["read"]}'
+	expect "POST deploy-tokens of go/$1 ($(jq -c 'del(.secret)' "$work/body"))" 201 "$status"
+	(umask 077 && printf 'machine lajstrom.test login deploy password %s\n' "$(jq -r .secret "$work/body")" >"$work/client/$2/.netrc")
+	rm -f "$work/body"
+}
+netrc "$repo" home
+ok "the TLS door at lajstrom.test in a container without another network, a deploy token of go/$repo with read in .netrc"
 
 # G-04: the go command builds a program from the repo and nothing else.
-printf 'module example.test/app\n\ngo 1.25\n' >"$work/client/app/go.mod"
-printf 'package main\n\nimport (\n\t"fmt"\n\n\t"example.test/Words"\n\t"example.test/greet"\n)\n\nfunc main() { fmt.Println(greet.Hello() + ", " + words.Hello()) }\n' \
-	>"$work/client/app/main.go"
-gocmd home get.log get example.test/greet@latest example.test/Words@latest || { cat "$work/get.log" >&2; fail "go get"; }
-gocmd home run.log run . || { cat "$work/run.log" >&2; fail "go run"; }
+app example.test/Words example.test/greet -- 'greet.Hello() + ", " + words.Hello()'
+want get.log "go get" "$repo" home get example.test/greet@latest example.test/Words@latest
+want run.log "go run" "$repo" home run .
 expect "go run" "hello from greet v1.1.0, hello from words v0.1.0" "$(tail -n 1 "$work/run.log")"
-gocmd home verify.log mod verify || { cat "$work/verify.log" >&2; fail "go mod verify"; }
-! gocmd bare denied.log list -m -versions example.test/greet || fail "go list without credentials passed: $(cat "$work/denied.log")"
+want verify.log "go mod verify" "$repo" home mod verify
+! gocmd "$repo" bare denied.log list -m -versions example.test/greet || fail "go list without credentials passed: $(cat "$work/denied.log")"
 grep -q '401 Unauthorized' "$work/denied.log" || fail "go list without credentials: $(cat "$work/denied.log")"
-ok "go get @latest, go run and go mod verify through https://lajstrom.test:$tls/go/$repo alone: v1.1.0 and v0.1.0; without .netrc a 401"
+ok "go get @latest, go run and go mod verify through https://lajstrom.test/go/$repo alone: v1.1.0 and v0.1.0; without .netrc a 401"
 
 # G-05: v1.1.0 deleted through the API.
 api DELETE "repos/go/$repo/packages/example.test%2Fgreet/versions/v1.1.0"
@@ -223,7 +281,7 @@ else
 	expect "DELETE of v1.1.0 ($(cat "$work/body"))" 204 "$status"
 	get example.test/greet/@v/list "$work/list.deleted"
 	expect "the list after the delete" "v1.0.0 v1.2.0-rc.1" "$(paste -sd' ' "$work/list.deleted")"
-	gocmd home latest.log list -m example.test/greet@latest || { cat "$work/latest.log" >&2; fail "go list -m @latest"; }
+	want latest.log "go list -m @latest" "$repo" home list -m example.test/greet@latest
 	expect "go list -m example.test/greet@latest" "example.test/greet v1.0.0" "$(tail -n 1 "$work/latest.log")"
 	ok "DELETE of v1.1.0: 204; the list and go list -m example.test/greet@latest have v1.0.0"
 fi
@@ -252,3 +310,64 @@ cmp "$work/mod.before" "$work/mod.after" || fail "the .mod of v1.0.0 after the r
 get 'example.test/!words/@v/v0.1.0.zip' "$work/zip.after"
 cmp "$work/words-v0.1.0.zip" "$work/zip.after" || fail "the zip of example.test/Words v0.1.0 after the reindex"
 ok "reindex of go/$repo made again: the same list, .mod and zip"
+
+[ -n "$upstream" ] || { step "without the proxy of an upstream and the group: GO_E2E_UPSTREAM is empty"; exit 0; }
+
+# G-07: a proxy repo of the public upstream: a build of public modules from an empty module cache,
+# and again from another empty one with nothing fetched.
+api POST repos "{\"format\":\"go\",\"name\":\"$proxy\",\"registry\":\"$backend\",\"kind\":\"proxy\",\"upstream\":{\"name\":\"$upstream\"}}"
+expect "POST /api/v1/repos go/$proxy, a proxy of the upstream $upstream, which the server's configuration must name in upstreams[] (run.sh does; GO_E2E_UPSTREAM= leaves the proxy out) ($(head -c 300 "$work/body"))" 201 "$status"
+created=("$proxy" "${created[@]}")
+# fetches prints how many zips go/$proxy fetched, from the audit log.
+fetches() {
+	api GET "audit?repo=go/$proxy&action=proxy.fetch&limit=1000"
+	jq 'if type == "array" then length else (.items // .events // .entries) | length end' "$work/body"
+}
+nosumdb='*'
+netrc "$proxy" public
+app rsc.io/quote github.com/BurntSushi/toml -- 'quote.Go(), toml.Key{"a"}'
+want pget.log "go get through the proxy" "$proxy" public get rsc.io/quote@latest github.com/BurntSushi/toml@v1.5.0
+want prun.log "go run through the proxy" "$proxy" public run .
+grep -q "Don't communicate by sharing memory" "$work/prun.log" || fail "go run through the proxy: $(cat "$work/prun.log")"
+want pverify.log "go mod verify through the proxy" "$proxy" public mod verify
+want pversions.log "go list -m -versions through the proxy" "$proxy" public list -m -versions rsc.io/quote
+grep -q '^rsc.io/quote .*v1.5.0 v1.5.1 v1.5.2' "$work/pversions.log" || fail "go list -m -versions rsc.io/quote: $(cat "$work/pversions.log")"
+fetched="$(fetches)"
+[ "$fetched" -gt 0 ] || fail "the audit log has no proxy.fetch of go/$proxy"
+mkdir "$work/client/again" && cp "$work/client/public/.netrc" "$work/client/again/"
+want pagain.log "go mod download through the proxy again" "$proxy" again mod download
+want pagain.log "go run through the proxy again" "$proxy" again run .
+expect "the proxy.fetch rows after the second build" "$fetched" "$(fetches)"
+! gocmd "$proxy" public pmissing.log get rsc.io/quote@v1.99.0 || fail "go get of a version that does not exist passed"
+ok "go get, go run and go mod verify of rsc.io/quote and github.com/BurntSushi/toml through the proxy go/$proxy of $upstream alone: $fetched zips fetched, and none for a second, empty module cache"
+
+# G-08: a group of the hosted repo and the proxy is the one GOPROXY of a build of both; a module
+# the hosted repo holds hides the upstream's.
+api POST repos "{\"format\":\"go\",\"name\":\"$group\",\"kind\":\"group\",\"group\":{\"members\":[\"$repo\",\"$proxy\"]}}"
+expect "POST /api/v1/repos go/$group ($(head -c 300 "$work/body"))" 201 "$status"
+created=("$group" "${created[@]}")
+module sampler rsc.io/sampler sampler v1.0.0
+status="$(curl -sS -K "$E2E_CURLRC" -o "$work/body" -D "$work/headers" -w '%{http_code}' -T "$work/sampler-v1.0.0.zip" "$base/go/$group/rsc.io/sampler/@v/v1.0.0.zip")"
+expect "PUT rsc.io/sampler v1.0.0 through the group ($(cat "$work/body"))" 201 "$status"
+netrc "$group" both
+app example.test/greet github.com/BurntSushi/toml -- 'greet.Hello(), toml.Key{"a"}'
+want gget.log "go get through the group" "$group" both get example.test/greet@latest github.com/BurntSushi/toml@v1.5.0
+want grun.log "go run through the group" "$group" both run .
+expect "go run through the group" "hello from greet v1.0.0 a" "$(tail -n 1 "$work/grun.log")"
+want ghidden.log "go list of a module that the hosted repo holds" "$group" both list -m -versions rsc.io/sampler
+expect "the versions of rsc.io/sampler through the group" "rsc.io/sampler v1.0.0" "$(tail -n 1 "$work/ghidden.log")"
+ok "go get and go run of example.test/greet and github.com/BurntSushi/toml through the group go/$group; rsc.io/sampler, published through it, hides the upstream's"
+
+# G-09: with a quarantine of a year the proxy lists and serves what is older, and the go command
+# prints why it does not get the newest version.
+want qnow.log "go list -m golang.org/x/text@latest" "$proxy" public list -m golang.org/x/text@latest
+newest="$(awk 'END { print $2 }' "$work/qnow.log")"
+api PATCH "repos/go/$proxy" '{"policy": {"quarantineNewVersions": "8760h"}}'
+expect "PATCH go/$proxy with a quarantine ($(head -c 300 "$work/body"))" 200 "$status"
+want qthen.log "go list -m golang.org/x/text@latest under a quarantine" "$proxy" public list -m golang.org/x/text@latest
+older="$(awk 'END { print $2 }' "$work/qthen.log")"
+[ -n "$older" ] && [ "$older" != "$newest" ] || fail "golang.org/x/text@latest is $older under a quarantine of a year, and $newest without one"
+! gocmd "$proxy" public qdenied.log mod download "golang.org/x/text@$newest" || fail "go mod download of $newest under a quarantine passed"
+grep -q "golang.org/x/text $newest is quarantined until" "$work/qdenied.log" || fail "go mod download of $newest under a quarantine: $(cat "$work/qdenied.log")"
+want qolder.log "go mod download of $older" "$proxy" public mod download "golang.org/x/text@$older"
+ok "a quarantine of a year on go/$proxy: golang.org/x/text@latest is $older and not $newest, whose download prints until when it is quarantined"

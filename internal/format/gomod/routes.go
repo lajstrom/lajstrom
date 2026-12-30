@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/opencontainers/go-digest"
 	"golang.org/x/mod/module"
 
 	"github.com/lajstrom/lajstrom/internal/auth"
@@ -94,21 +93,6 @@ func parsePath(path string) (request, error) {
 	return request{}, notFound
 }
 
-// start returns the repo of the request once the principal may perform a on it; otherwise it
-// answers the error and ok is false.
-func (h *handlers) start(w http.ResponseWriter, r *http.Request, a auth.Action) (repo index.Repo, ok bool) {
-	repo, ok = format.RepoFrom(r.Context())
-	if !ok {
-		h.fail(w, r, errors.New("go: the route has no repo"))
-		return index.Repo{}, false
-	}
-	if err := format.Authorize(r.Context(), h.deps, a, repo); err != nil {
-		h.fail(w, r, err)
-		return index.Repo{}, false
-	}
-	return repo, true
-}
-
 // fail answers err with format.WriteError, whose text the go command prints, and logs it when the
 // status is a 5xx, whose cause the client does not see.
 func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
@@ -120,8 +104,13 @@ func (h *handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
 
 // get serves a document of a module or a zip.
 func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
-	repo, ok := h.start(w, r, auth.ActionRead)
+	repo, ok := format.RepoFrom(r.Context())
 	if !ok {
+		h.fail(w, r, errors.New("go: the route has no repo"))
+		return
+	}
+	if err := format.Authorize(r.Context(), h.deps, auth.ActionRead, repo); err != nil {
+		h.fail(w, r, err)
 		return
 	}
 	q, err := parsePath(r.PathValue("path"))
@@ -141,23 +130,46 @@ func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
 	format.ServeDocument(w, r, c, contentType(q.kind))
 }
 
-// document returns the document of a request: the list and @latest from index_cache, rendered on a
-// miss, the .info and the .mod from the version's row. Those two are served of a version that the
-// policy refuses too: the go command reads them first, and the reason comes with the zip's 403.
+// document returns the document of a request. A hosted repo's list and @latest come from
+// index_cache, rendered on a miss, its .info and .mod from the version's row (HostedDocument); a
+// proxy repo's and a group's come from the core (format.Proxy).
 func (h *handlers) document(ctx context.Context, repo index.Repo, q request) (*index.Cache, error) {
-	_, version, ok := strings.Cut(q.kind, ":")
-	if !ok {
-		return format.CachedDocument(ctx, h.deps.Index, Plugin{}, repo, format.IndexScope(q.module), q.kind)
+	if proxied(repo) {
+		core, err := h.proxyCore(repo)
+		if err != nil {
+			return nil, err
+		}
+		c, err := core.Document(ctx, repo, q.module, q.kind)
+		return c, asked(q.module, q.kind, err)
 	}
-	_, v, err := h.version(ctx, repo, q.module, version)
-	if err != nil {
-		return nil, err
+	if c, ok, err := (Plugin{}).HostedDocument(ctx, repo, q.module, q.kind, h.deps.Index); ok || err != nil {
+		return c, err
 	}
-	d, err := versionDocument(q.module, q.kind, *v)
-	if err != nil {
-		return nil, err
+	return format.CachedDocument(ctx, h.deps.Index, Plugin{}, repo, format.IndexScope(q.module), q.kind)
+}
+
+// asked returns err, a 404 of the core with the path of what was asked for: the go command prints
+// the text, and the core's names the module, which may well be there, and not the version.
+func asked(mod, kind string, err error) error {
+	if errors.Is(err, index.ErrNotFound) {
+		return fmt.Errorf("go: %s: %w", documentPath(mod, kind), err)
 	}
-	return &index.Cache{Content: d.Content, SHA256: digest.FromBytes(d.Content).Encoded(), RenderedAt: v.CreatedAt}, nil
+	return err
+}
+
+// proxied reports whether the documents and the zips of repo come from the core of proxy and
+// group repos: a proxy repo's and a group's.
+func proxied(repo index.Repo) bool {
+	return repo.Kind == index.KindProxy || repo.Kind == index.KindGroup
+}
+
+// proxyCore returns the core of proxy and group repos, or an error wrapping
+// format.ErrUnsupported when the server has none.
+func (h *handlers) proxyCore(repo index.Repo) (format.Proxy, error) {
+	if h.deps.Proxy == nil {
+		return nil, fmt.Errorf("%w: go/%s is a %s repo, and this server serves none", format.ErrUnsupported, repo.Name, repo.Kind)
+	}
+	return h.deps.Proxy, nil
 }
 
 // zip serves the zip of a version through format.ServeBlob: one request to the backend at most, a
@@ -166,7 +178,7 @@ func (h *handlers) document(ctx context.Context, repo index.Repo, q request) (*i
 // Docker-Content-Digest its manifest digest. A stream that breaks after the headers is logged.
 func (h *handlers) zip(w http.ResponseWriter, r *http.Request, repo index.Repo, mod, version string) {
 	ctx := r.Context()
-	m, err := h.file(ctx, repo, mod, version)
+	m, repo, err := h.file(ctx, repo, mod, version)
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -193,31 +205,32 @@ func (h *handlers) zip(w http.ResponseWriter, r *http.Request, repo index.Repo, 
 	}
 }
 
-// version returns the version of the module mod in the index; index.ErrNotFound when the repo does
-// not hold it.
-func (h *handlers) version(ctx context.Context, repo index.Repo, mod, version string) (*index.Package, *index.Version, error) {
-	notFound := fmt.Errorf("%w: go/%s has no %s@%s", index.ErrNotFound, repo.Name, mod, version)
-	pkg, err := index.PackageAt(ctx, h.deps.Index, repo.ID, packagePath(mod))
-	if errors.Is(err, index.ErrNotFound) {
-		return nil, nil, notFound
+// file returns the zip of the version of the module mod, and the repo that holds it: a hosted
+// repo's from its index, index.ErrNotFound when it does not hold the version; a proxy repo's held,
+// or fetched from the upstream by the core, and a group's from the member that has it.
+func (h *handlers) file(ctx context.Context, repo index.Repo, mod, version string) (*index.FileMatch, index.Repo, error) {
+	if !proxied(repo) {
+		m, err := h.hostedFile(ctx, repo, mod, version)
+		return m, repo, err
 	}
+	core, err := h.proxyCore(repo)
 	if err != nil {
-		return nil, nil, fmt.Errorf("go: the module %s: %w", mod, err)
+		return nil, repo, err
 	}
-	v, err := h.deps.Index.GetVersion(ctx, pkg.ID, version, "")
-	if errors.Is(err, index.ErrNotFound) {
-		return nil, nil, notFound
+	m, err := core.File(ctx, repo, documentPath(mod, kindZip+version))
+	if err != nil || m.Package.RepoID == repo.ID {
+		return m, repo, asked(mod, kindZip+version, err)
 	}
+	member, err := h.deps.Index.GetRepoByID(ctx, m.Package.RepoID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("go: %s@%s: %w", mod, version, err)
+		return nil, repo, fmt.Errorf("go: the member of go/%s that holds %s@%s: %w", repo.Name, mod, version, err)
 	}
-	return pkg, v, nil
+	return m, *member, nil
 }
 
-// file returns the zip of the version of the module mod in the index; index.ErrNotFound when the
-// repo does not hold it.
-func (h *handlers) file(ctx context.Context, repo index.Repo, mod, version string) (*index.FileMatch, error) {
-	pkg, v, err := h.version(ctx, repo, mod, version)
+// hostedFile returns the zip of a version that a hosted repo holds.
+func (h *handlers) hostedFile(ctx context.Context, repo index.Repo, mod, version string) (*index.FileMatch, error) {
+	pkg, v, err := versionOf(ctx, h.deps.Index, repo, mod, version)
 	if err != nil {
 		return nil, err
 	}
@@ -243,17 +256,28 @@ type publishResponse struct {
 // /go/<repo>/$module/@v/$version.zip, which needs write. The GOPROXY protocol has no publish; the
 // path is the one the zip is then read from. The path is checked first (400), before the body is
 // read. The body, bounded by the repo policy's maxFileSize (format.LimitBody, 413 above it),
-// streams into the registry through deps.Ingest.UploadStream (ADR 0014).
+// streams into the registry through deps.Ingest.UploadStream (ADR 0014). A proxy repo takes none,
+// 405; a group's is its hosted member's, with read on the group and write on the member, 405
+// without one (format.WriteTarget, docs/spec/proxy-and-group.md §8.4).
 //
 // The answer is 201 with Location, the path of the zip, Docker-Content-Digest, the manifest
 // digest, and a JSON body. The same bytes again are the idempotent repeat of ingest, 201 with the
 // digest of the manifest stored first; other bytes under a version that exists are its 409.
 func (h *handlers) publish(w http.ResponseWriter, r *http.Request) {
-	repo, ok := h.start(w, r, auth.ActionWrite)
+	target, ok := format.RepoFrom(r.Context())
 	if !ok {
+		h.fail(w, r, errors.New("go: the route has no repo"))
 		return
 	}
-	ctx, path := r.Context(), r.PathValue("path")
+	ctx, repo, err := format.WriteTarget(r.Context(), h.deps, target)
+	if err == nil {
+		err = format.Authorize(ctx, h.deps, auth.ActionWrite, repo)
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	path := r.PathValue("path")
 	q, err := parsePath(path)
 	version, ok := q.zipVersion()
 	if err != nil || !ok {
@@ -281,7 +305,7 @@ func (h *handlers) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hdr := w.Header()
-	hdr.Set("Location", "/"+Name+"/"+repo.Name+"/"+documentPath(q.module, q.kind))
+	hdr.Set("Location", "/"+Name+"/"+target.Name+"/"+documentPath(q.module, q.kind))
 	hdr.Set("Docker-Content-Digest", pub.Digest.String())
 	hdr.Set("Content-Type", contentTypeJSON)
 	w.WriteHeader(http.StatusCreated)

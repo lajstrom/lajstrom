@@ -31,6 +31,11 @@ What the client does, read from Go 1.27.5 (`cmd/go/internal/modfetch`, `web`, `a
   command refuses a URL with a user over http, and sends nothing of `.netrc` there.
 - **No publish.** The protocol has no write: proxies fetch from version control.
 
+What proxy.golang.org answers, tried on the same day: `list`, `@latest` and `.info` have neither
+`ETag` nor `Last-Modified`; the `Time` of a `.info` is the commit's; the `Last-Modified` of a `.mod`
+and of a `.zip` is the time [index.golang.org](https://index.golang.org/index) has for the version,
+when the proxy first had it (7 of 7 versions compared). No answer has a checksum.
+
 ## Considered options
 
 For the publish:
@@ -56,6 +61,16 @@ For a zip with entries for directories, which `git archive` and `zip -r` write:
   modified module on each machine that has it.
 - **Refuse it** at the publish, with the command that takes the entries out.
 - **Rewrite it**: the stored bytes are no longer those of the client.
+
+For the clock of a quarantine in a proxy repo:
+
+- **The `Time` of the `.info`.** One request, and the author of a module sets it: a commit dated a
+  year ago passes any quarantine on the day it is pushed.
+- **The first time the repo saw the version.** Nobody outside sets it, and on the day the quarantine
+  is turned on every version of every module is new, so no build passes.
+- **index.golang.org**, which has the times: one feed of every version of every module, and no
+  lookup by module.
+- **The `Last-Modified` of the `.mod`**, a request per version once.
 
 ## Decision
 
@@ -95,8 +110,28 @@ first, and would print "unknown revision" where the user needs the reason.
 one row of the index each, and are not: a module of a CI that publishes every commit has thousands
 of versions, whose documents would be rendered again at each publish.
 
+**A proxy repo** keeps the four documents of a GOPROXY each under its kind, and those of a version
+for a year: they do not change, and a module graph has hundreds. The `.mod` lists the zip, which is
+taken without a checksum, there being none, and read as a publish is; its `go.mod` must be the
+`.mod`. The go command has the hash of the zip, in `go.sum` or from the checksum database, and
+checks it.
+
+**The clock of a quarantine** is the `Last-Modified` of the `.mod`, and the first time the repo saw
+the version for an upstream that sends none. The core asks for it before it renders a list, for the
+versions that have no clock yet, and keeps the time and not the document. `@latest` of a refused
+version is `403` and not `404`: after a `404` the go command goes on to the next `GOPROXY`, past the
+quarantine.
+
+**A group** merges the lists and takes the higher `@latest`; the hosted member's module hides the
+upstream's of the same path, as in every format.
+
 ## Consequences
 
+- With a quarantine, the first list of a module costs a request per version: 1862 of
+  `github.com/aws/aws-sdk-go` took 4 to 5 s, 16 at a time. The lists after it ask for the new
+  versions.
+- A quarantine holds as far as the upstream's `Last-Modified` does. Another GOPROXY than
+  proxy.golang.org may send the time of a file it wrote again, which lengthens it, or none.
 - A build machine without a way to the internet or to Git builds private modules with one `GOPROXY`
   and one `.netrc` entry.
 - `GONOSUMDB` must name the private modules: the go command would ask
@@ -106,4 +141,5 @@ of versions, whose documents would be rendered again at each publish.
 - Two packages whose names differ in case only may be in a repo, and `docker` and `oras` users see
   `_u1` in their names.
 - `golang.org/x/mod` becomes a direct dependency; it was in the module graph.
-- Proxy and group repos and the checksum database come next (#1497).
+- The checksum database comes next (#1497). Until then the go command asks sum.golang.org itself for
+  a version that `go.sum` does not have, unless `GONOSUMDB` or `GOSUMDB=off` says otherwise.

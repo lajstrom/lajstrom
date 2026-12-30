@@ -54,7 +54,8 @@
 # for a registry without a catalog (#37), and the repos
 # raw/scratch, apt/ubuntu, apt/e2e and pypi/e2e on it, none readable anonymously; the upstream
 # npmjs at $LAJSTROM_E2E_NPM_UPSTREAM (default https://registry.npmjs.org/), which npm.sh makes
-# a proxy repo of; the upstream e2e-oci of format oci at http://$LAJSTROM_E2E_OCI_UPSTREAM
+# a proxy repo of; the upstream golang at $LAJSTROM_E2E_GO_UPSTREAM (default
+# https://proxy.golang.org/), for go.sh; the upstream e2e-oci of format oci at http://$LAJSTROM_E2E_OCI_UPSTREAM
 # (default the registry local's host:port, exported), without credentials, which ociproxy.sh
 # seeds with crane and makes an oci proxy repo of; and the user
 # $LAJSTROM_E2E_USER with the admin binding, made with the bootstrap token of the file
@@ -255,6 +256,9 @@ upstreams:
   - name: npmjs
     format: npm
     url: "${LAJSTROM_E2E_NPM_UPSTREAM:-https://registry.npmjs.org/}"
+  - name: golang
+    format: go
+    url: "${LAJSTROM_E2E_GO_UPSTREAM:-https://proxy.golang.org/}"
   - name: e2e-oci
     format: oci
     url: "http://$LAJSTROM_E2E_OCI_UPSTREAM"

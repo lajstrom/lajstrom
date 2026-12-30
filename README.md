@@ -116,7 +116,7 @@ best part of it:
 | [Quick start: maven](docs/quickstart/maven.md) | `mvn deploy` or Gradle's `publish` in, `mvn dependency:get` or a Gradle build out, with all four checksums |
 | [Quick start: rpm](docs/quickstart/rpm.md) | an `.rpm` in with `curl -T` or `oras push`, out with `dnf install` or `zypper install` from a GPG-checked repo |
 | [Quick start: terraform](docs/quickstart/terraform.md) | a module's `.tar.gz` in with `curl -T`, out with `terraform init` or `tofu init`; OpenTofu's `oci://` instead |
-| [Quick start: go](docs/quickstart/go.md) | a module zip in with `curl -T`, out with `go get` through `GOPROXY`; private modules, `.netrc`, CI |
+| [Quick start: go](docs/quickstart/go.md) | a module zip in with `curl -T`, out with `go get` through `GOPROXY`; private modules, `.netrc`, CI, a proxy of proxy.golang.org and a group |
 | [Quick start: npm](docs/quickstart/npm.md) | `npm publish`, `pnpm` and `yarn npm publish` in, `npm install` out, dist-tags, tokens, a proxy of npmjs.org, coming from Verdaccio |
 | [Quick start: a pull-through cache of Docker Hub](docs/quickstart/oci-proxy.md) | `docker pull`, `crane pull` and containerd through an `oci` proxy repo of Docker Hub, ghcr.io, quay.io; Talos mirrors |
 | [Talos Linux from Lajstrom](docs/guides/talos.md) | installer and extension images, nodes pulling through `oci` proxy repos with a token, boot assets for ISO and iPXE in `raw` repos, upgrades, Image Factory; what is missing |
