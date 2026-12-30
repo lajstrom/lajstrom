@@ -82,6 +82,10 @@ upstreams: []                         # registries that proxy repos serve (ADR 0
 #    timeout: 30s                     # up to the response headers, and every wait for the next bytes of a body
 #    retries: 2
 #    maxMetadataSize: 67108864        # the largest document of one name that is cached
+#  - name: golang
+#    format: go
+#    url: "https://proxy.golang.org/"
+#    sumdb: "https://sum.golang.org"  # a go upstream's checksum database; the default for proxy.golang.org
 
 ingest:
   claimTTL: 10m                       # a publish's claim on a tag older than this is stale and taken over

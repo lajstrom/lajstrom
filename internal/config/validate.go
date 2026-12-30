@@ -850,8 +850,23 @@ func (u Upstream) validate(p *problems, key string) {
 	if u.MaxMetadataSize < 0 {
 		p.add(key+".maxMetadataSize", "must not be negative")
 	}
+	u.validateSumDB(p, key)
 	u.validateAuth(p, key)
 	u.validateOCI(p, key)
+}
+
+func (u Upstream) validateSumDB(p *problems, key string) {
+	if u.SumDB == "" {
+		return
+	}
+	if u.Format != FormatGo {
+		p.add(key+".sumdb", "only an upstream of format %s has it", FormatGo)
+		return
+	}
+	// Not quoted, as the URL.
+	if v, err := url.Parse(u.SumDB); err != nil || !isHTTP(v) || v.User != nil || v.RawQuery != "" || v.ForceQuery || v.Fragment != "" {
+		p.add(key+".sumdb", "must be an absolute http(s) URL without credentials, a query or a fragment")
+	}
 }
 
 // validateAuth checks the credentials of an upstream: a token file alone, a username with one

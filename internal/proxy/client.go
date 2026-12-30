@@ -47,12 +47,13 @@ var errMissing = fmt.Errorf("proxy: the upstream does not have it: %w", index.Er
 type Upstream struct {
 	name, format    string
 	base            *url.URL
+	sumdb           *url.URL // the checksum database of a go upstream (config.Upstream.ChecksumDB); nil for none of its own
 	timeout         time.Duration
 	retries         int
 	maxMetadataSize int64
 	authorization   string // the value of Authorization on the upstream's origin; never logged
 	client          *http.Client
-	guard           *egress.Guard // trusts the upstream's host and the egress proxies the environment chose
+	guard           *egress.Guard // trusts the upstream's host, its checksum database's, and the egress proxies the environment chose
 	log             *slog.Logger
 }
 
@@ -80,6 +81,12 @@ func NewUpstream(c config.Upstream, o UpstreamOptions) (*Upstream, error) {
 	}
 	u := &Upstream{name: c.Name, format: c.Format, base: base, timeout: c.Timeout, retries: max(c.Retries, 0),
 		maxMetadataSize: c.MaxMetadataSize, authorization: o.Authorization, guard: egress.NewGuard(base.Hostname()), log: o.Log}
+	if db := c.ChecksumDB(); db != "" {
+		if u.sumdb, err = url.Parse(strings.TrimSuffix(db, "/") + "/"); err != nil {
+			return nil, fmt.Errorf("proxy: upstreams %s: the URL of the checksum database does not parse", c.Name)
+		}
+		u.guard = egress.NewGuard(base.Hostname(), u.sumdb.Hostname())
+	}
 	if u.timeout <= 0 {
 		u.timeout = config.DefaultUpstreamTimeout
 	}

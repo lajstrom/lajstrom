@@ -125,6 +125,13 @@ quarantine.
 **A group** merges the lists and takes the higher `@latest`; the hosted member's module hides the
 upstream's of the same path, as in every format.
 
+**The checksum database** is passed on, `/sumdb/<db>/…`, and not kept: what it says is signed, the
+go command checks it, and a cache would be one more thing to be stale. proxy.golang.org answers
+`404` there, so the upstream's configuration names the database, sum.golang.org by default. The go
+command asks a proxy that supports the database and nothing else, so a lookup is also where a
+private name would leave: a name that `deny` refuses or that the group's hosted repo holds is not
+sent.
+
 ## Consequences
 
 - With a quarantine, the first list of a module costs a request per version: 1862 of
@@ -141,5 +148,8 @@ upstream's of the same path, as in every format.
 - Two packages whose names differ in case only may be in a repo, and `docker` and `oras` users see
   `_u1` in their names.
 - `golang.org/x/mod` becomes a direct dependency; it was in the module graph.
-- The checksum database comes next (#1497). Until then the go command asks sum.golang.org itself for
-  a version that `go.sum` does not have, unless `GONOSUMDB` or `GOSUMDB=off` says otherwise.
+- A machine whose one way out is Lajstrom builds and adds modules with the hashes checked against
+  sum.golang.org. While that cannot be reached, a version that `go.sum` does not have cannot be added;
+  a build with a complete `go.sum` does not ask.
+- A private module that `GONOSUMDB` does not name fails with a text that says so, where the group
+  holds it. A misspelt private path is held by nobody and is looked up, as it is without Lajstrom.

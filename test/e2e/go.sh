@@ -19,9 +19,11 @@
 #   - a proxy repo golang-<run> of the upstream $GO_E2E_UPSTREAM of the server's configuration
 #     (golang; run.sh configures it as https://proxy.golang.org/): go get, go run and go mod verify
 #     of rsc.io/quote and github.com/BurntSushi/toml with the proxy as the only GOPROXY, and again
-#     from another empty module cache, with no zip fetched (audit rows proxy.fetch);
+#     from another empty module cache, with no zip fetched (audit rows proxy.fetch); the hashes are
+#     from sum.golang.org, which the go command reads through the proxy;
 #   - a group all-<run> of the repo and the proxy: a program of a private and a public module, and
-#     rsc.io/sampler published through the group, which hides the upstream's versions;
+#     rsc.io/sampler published through the group, which hides the upstream's versions; a private
+#     module that GONOSUMDB does not name is not looked up, and the go command prints why;
 #   - a quarantine of a year on the proxy: golang.org/x/text@latest is an older version, and the go
 #     command prints until when the newest is quarantined.
 #
@@ -266,9 +268,11 @@ want get.log "go get" "$repo" home get example.test/greet@latest example.test/Wo
 want run.log "go run" "$repo" home run .
 expect "go run" "hello from greet v1.1.0, hello from words v0.1.0" "$(tail -n 1 "$work/run.log")"
 want verify.log "go mod verify" "$repo" home mod verify
+want versions.log "go list -m -versions" "$repo" home list -m -versions example.test/greet
+expect "go list -m -versions example.test/greet" "example.test/greet v1.0.0 v1.1.0 v1.2.0-rc.1" "$(tail -n 1 "$work/versions.log")"
 ! gocmd "$repo" bare denied.log list -m -versions example.test/greet || fail "go list without credentials passed: $(cat "$work/denied.log")"
 grep -q '401 Unauthorized' "$work/denied.log" || fail "go list without credentials: $(cat "$work/denied.log")"
-ok "go get @latest, go run and go mod verify through https://lajstrom.test/go/$repo alone: v1.1.0 and v0.1.0; without .netrc a 401"
+ok "go get @latest, go run, go mod verify and go list -m -versions through https://lajstrom.test/go/$repo alone: v1.1.0 and v0.1.0; without .netrc a 401"
 
 # G-05: v1.1.0 deleted through the API.
 api DELETE "repos/go/$repo/packages/example.test%2Fgreet/versions/v1.1.0"
@@ -314,7 +318,8 @@ ok "reindex of go/$repo made again: the same list, .mod and zip"
 [ -n "$upstream" ] || { step "without the proxy of an upstream and the group: GO_E2E_UPSTREAM is empty"; exit 0; }
 
 # G-07: a proxy repo of the public upstream: a build of public modules from an empty module cache,
-# and again from another empty one with nothing fetched.
+# and again from another empty one with nothing fetched. The hashes come from the checksum database
+# through the proxy: the containers have no other way to it.
 api POST repos "{\"format\":\"go\",\"name\":\"$proxy\",\"registry\":\"$backend\",\"kind\":\"proxy\",\"upstream\":{\"name\":\"$upstream\"}}"
 expect "POST /api/v1/repos go/$proxy, a proxy of the upstream $upstream, which the server's configuration must name in upstreams[] (run.sh does; GO_E2E_UPSTREAM= leaves the proxy out) ($(head -c 300 "$work/body"))" 201 "$status"
 created=("$proxy" "${created[@]}")
@@ -323,12 +328,13 @@ fetches() {
 	api GET "audit?repo=go/$proxy&action=proxy.fetch&limit=1000"
 	jq 'if type == "array" then length else (.items // .events // .entries) | length end' "$work/body"
 }
-nosumdb='*'
+nosumdb=""
 netrc "$proxy" public
 app rsc.io/quote github.com/BurntSushi/toml -- 'quote.Go(), toml.Key{"a"}'
 want pget.log "go get through the proxy" "$proxy" public get rsc.io/quote@latest github.com/BurntSushi/toml@v1.5.0
 want prun.log "go run through the proxy" "$proxy" public run .
 grep -q "Don't communicate by sharing memory" "$work/prun.log" || fail "go run through the proxy: $(cat "$work/prun.log")"
+[ -s "$work/client/public/go/pkg/sumdb/sum.golang.org/latest" ] || fail "go get did not read the checksum database through the proxy"
 want pverify.log "go mod verify through the proxy" "$proxy" public mod verify
 want pversions.log "go list -m -versions through the proxy" "$proxy" public list -m -versions rsc.io/quote
 grep -q '^rsc.io/quote .*v1.5.0 v1.5.1 v1.5.2' "$work/pversions.log" || fail "go list -m -versions rsc.io/quote: $(cat "$work/pversions.log")"
@@ -339,7 +345,7 @@ want pagain.log "go mod download through the proxy again" "$proxy" again mod dow
 want pagain.log "go run through the proxy again" "$proxy" again run .
 expect "the proxy.fetch rows after the second build" "$fetched" "$(fetches)"
 ! gocmd "$proxy" public pmissing.log get rsc.io/quote@v1.99.0 || fail "go get of a version that does not exist passed"
-ok "go get, go run and go mod verify of rsc.io/quote and github.com/BurntSushi/toml through the proxy go/$proxy of $upstream alone: $fetched zips fetched, and none for a second, empty module cache"
+ok "go get, go run and go mod verify of rsc.io/quote and github.com/BurntSushi/toml through the proxy go/$proxy of $upstream alone: $fetched zips fetched, their hashes from sum.golang.org through it, and none for a second, empty module cache"
 
 # G-08: a group of the hosted repo and the proxy is the one GOPROXY of a build of both; a module
 # the hosted repo holds hides the upstream's.
@@ -350,6 +356,7 @@ module sampler rsc.io/sampler sampler v1.0.0
 status="$(curl -sS -K "$E2E_CURLRC" -o "$work/body" -D "$work/headers" -w '%{http_code}' -T "$work/sampler-v1.0.0.zip" "$base/go/$group/rsc.io/sampler/@v/v1.0.0.zip")"
 expect "PUT rsc.io/sampler v1.0.0 through the group ($(cat "$work/body"))" 201 "$status"
 netrc "$group" both
+nosumdb='example.test/*,rsc.io/sampler'
 app example.test/greet github.com/BurntSushi/toml -- 'greet.Hello(), toml.Key{"a"}'
 want gget.log "go get through the group" "$group" both get example.test/greet@latest github.com/BurntSushi/toml@v1.5.0
 want grun.log "go run through the group" "$group" both run .
@@ -357,6 +364,12 @@ expect "go run through the group" "hello from greet v1.0.0 a" "$(tail -n 1 "$wor
 want ghidden.log "go list of a module that the hosted repo holds" "$group" both list -m -versions rsc.io/sampler
 expect "the versions of rsc.io/sampler through the group" "rsc.io/sampler v1.0.0" "$(tail -n 1 "$work/ghidden.log")"
 ok "go get and go run of example.test/greet and github.com/BurntSushi/toml through the group go/$group; rsc.io/sampler, published through it, hides the upstream's"
+nosumdb=""
+mkdir "$work/client/forgot" && cp "$work/client/both/.netrc" "$work/client/forgot/"
+app example.test/greet -- 'greet.Hello()'
+! gocmd "$group" forgot gforgot.log get example.test/greet@latest || fail "go get of a private module that GONOSUMDB does not name passed"
+grep -q "go/$repo holds .*GONOSUMDB" "$work/gforgot.log" || fail "go get of a private module that GONOSUMDB does not name: $(cat "$work/gforgot.log")"
+ok "go get of example.test/greet without GONOSUMDB through go/$group: refused by the group, which names GONOSUMDB"
 
 # G-09: with a quarantine of a year the proxy lists and serves what is older, and the go command
 # prints why it does not get the newest version.

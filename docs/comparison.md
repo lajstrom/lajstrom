@@ -421,7 +421,7 @@ Hub, ghcr.io and quay.io ([#442]) and the live ECR measurements ([#19]); so did 
 | Read-only web UI | in progress in [lajstrom-ui](https://github.com/lajstrom/lajstrom-ui) | [#70] |
 | pypi and maven proxy and group repos | post-MVP, not scheduled | [#67], [#68] |
 | Helm chart | in the repository ([deploy/helm.md](deploy/helm.md)), published with each release from v0.1.0 as `oci://ghcr.io/lajstrom/charts/lajstrom` | [#82] |
-| Go modules | hosted, proxy and group repos work; the checksum database is the next step ([ADR 0041](adr/0041-go-modules-a-repo-is-a-goproxy.md)) | [#1497](https://github.com/lajstrom/lajstrom/issues/1497) |
+| Go modules | hosted, proxy and group repos and the checksum database work ([ADR 0041](adr/0041-go-modules-a-repo-is-a-goproxy.md)) | [#1497](https://github.com/lajstrom/lajstrom/issues/1497) |
 | cargo, NuGet | on demand: no issue yet; open one with the use case | none |
 
 ## 7. Who it fits

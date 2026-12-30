@@ -834,8 +834,7 @@ Implements the [GOPROXY protocol](https://go.dev/ref/mod#goproxy-protocol) of th
 as the protocol escapes them, each capital written as `!` and its lowercase letter:
 `github.com/!azure/go-autorest`, `v1.0.0-!r!c1`. A path below `/go/<repo>/` that is none of these,
 a module path or a version that the go command does not take, and a capital that is not escaped,
-is `404`. Errors are `text/plain`, which the go command prints. Post-MVP: the checksum database
-(`/sumdb/…`, `404` now: the go command then asks sum.golang.org itself).
+is `404`. Errors are `text/plain`, which the go command prints.
 
 | Method and path | Meaning |
 | --- | --- |
@@ -855,8 +854,8 @@ A version is immutable while it exists. It is deleted as in every format: `DELET
 its manifest on `/v2`. `oras push` to `/v2/go/<repo>/<package path>:<tag>` with the go profile
 works too; the package path of a module with capitals is in manifest-profile.md §4.1.
 
-Client config: the repo as `GOPROXY`, the private modules in `GONOSUMDB`, which keeps their names
-from the public checksum database, and a personal access token or a deploy token with `read` in
+Client config: the repo as `GOPROXY`, the private modules in `GONOSUMDB`, which the public checksum
+database does not have, and a personal access token or a deploy token with `read` in
 `.netrc`. The go command sends credentials over https only.
 
 ```sh
@@ -897,6 +896,30 @@ above but the `PUT`, `405`. Its upstream is a GOPROXY, `https://proxy.golang.org
 - A module that the hosted member has hides the upstream's of the same path, unless `group.merge`
   names it: a version it does not have is `404`, and nothing is asked upstream.
 - The `PUT` goes to the hosted member; its `Location` is below the group.
+
+**Checksum database.** The go command looks a version that `go.sum` does not have yet up in a
+[checksum database](https://go.dev/ref/mod#checksum-database), sum.golang.org by default. It asks
+its GOPROXY for the database first, and once that says yes it goes there alone and never to the
+database itself. All need `read`; `<db>` is the database's name, `sum.golang.org`:
+
+| Method and path | Meaning |
+| --- | --- |
+| `GET /go/<repo>/sumdb/<db>/supported` | `200`, empty, when the repo answers for the database, else `404`: the go command asks the next `GOPROXY`, or the database |
+| `GET /go/<repo>/sumdb/<db>/lookup/<module>@<version>` | the record of the version, `text/plain; charset=UTF-8` |
+| `GET /go/<repo>/sumdb/<db>/latest` | the signed tree head, `text/plain; charset=UTF-8` |
+| `GET /go/<repo>/sumdb/<db>/tile/<height>/<level>/<number>[.p/<width>]` | a tile of the tree, `application/octet-stream`; `data` as `<level>` is one of records |
+
+- A proxy repo answers for the database of its upstream (`upstreams[].sumdb`, by default
+  sum.golang.org with proxy.golang.org) and for no other. An upstream without one is asked itself,
+  below `sumdb/<db>/` of its URL, as another Lajstrom or GOPROXY answers it. A hosted repo and an
+  offline proxy have none, `404`.
+- The answers are sent on as they are and kept nowhere: the database signs them, and the go command
+  checks the signature and the tree. Lajstrom vouches for none of it.
+- **The name of a private module does not leave the server.** A lookup of a module that `deny`
+  refuses is `403`; one of a module that the hosted member of a group hides (§8.2 of
+  proxy-and-group.md) is `404`, and the text names `GONOSUMDB`, where private modules belong.
+  Neither is sent. A module that no repo holds is looked up as asked.
+- A group asks its proxy members in order, until one has an answer.
 
 ## 4. Management API `/api/v1`
 

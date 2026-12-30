@@ -34,6 +34,7 @@ type fakeGoproxy struct {
 	mu    sync.Mutex
 	files map[string]goproxyFile
 	asked []string
+	auth  []string        // the Authorization of each request
 	down  map[string]bool // the paths that are 500; "" for every path
 }
 
@@ -49,7 +50,7 @@ func newFakeGoproxy(t *testing.T) *fakeGoproxy {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		p := strings.TrimPrefix(r.URL.Path, "/")
-		u.asked = append(u.asked, p)
+		u.asked, u.auth = append(u.asked, p), append(u.auth, r.Header.Get("Authorization"))
 		f, ok := u.files[p]
 		switch {
 		case u.down[p] || u.down[""]:
@@ -117,7 +118,9 @@ type proxyEnv struct {
 	now    atomic.Int64
 }
 
-func newProxyEnv(t *testing.T, repoPolicy string) *proxyEnv {
+// newProxyEnv has repoPolicy as the policy of go/public, and the upstream's configuration as each of
+// set changes it.
+func newProxyEnv(t *testing.T, repoPolicy string, set ...func(*config.Upstream)) *proxyEnv {
 	t.Helper()
 	ctx := t.Context()
 	e := &proxyEnv{env: newEnv(t), up: newFakeGoproxy(t)}
@@ -132,8 +135,12 @@ func newProxyEnv(t *testing.T, repoPolicy string) *proxyEnv {
 	must(t, e.st.CreateRepo(ctx, &all))
 	must(t, e.st.SetGroupMembers(ctx, all.ID, []int64{e.repo.ID, e.public.ID}))
 	log := slog.New(slog.NewTextHandler(&e.log, nil))
-	up, err := proxy.NewUpstream(config.Upstream{Name: "golang", Format: Name, URL: e.up.srv.URL + "/", Timeout: 5 * time.Second, Retries: -1},
-		proxy.UpstreamOptions{Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }, Log: log})
+	cfg := config.Upstream{Name: "golang", Format: Name, URL: e.up.srv.URL + "/", Timeout: 5 * time.Second, Retries: -1}
+	for _, f := range set {
+		f(&cfg)
+	}
+	up, err := proxy.NewUpstream(cfg, proxy.UpstreamOptions{Authorization: "Bearer upstream-only", Log: log,
+		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }})
 	must(t, err)
 	providers := provider.Map{"local": e.prov}
 	clock := func() time.Time { return time.Unix(0, e.now.Load()).UTC() }

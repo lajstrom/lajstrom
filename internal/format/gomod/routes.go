@@ -113,6 +113,10 @@ func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
+	if q, ok := parseSumDB(r.PathValue("path")); ok {
+		h.sumDB(w, r, repo, q)
+		return
+	}
 	q, err := parsePath(r.PathValue("path"))
 	if err != nil {
 		h.fail(w, r, err)
