@@ -53,6 +53,7 @@ it by name. The API never takes a URL or a file path (§9). Keys, for configurat
 | `upstreams[].auth.ecr.region` | AWS region | the URL's, else the SDK's | The region whose ECR API gives the token; empty takes the one in the URL's host (`<account>.dkr.ecr.<region>.amazonaws.com`), else the SDK's. |
 | `upstreams[].auth.ecr.endpoint` | absolute `http(s)` URL | the SDK's | The ECR API's endpoint instead of the SDK's for the region: a VPC endpoint. |
 | `upstreams[].auth.gcp` | map, no keys | unset | An `oci` upstream's: an access token of the workload's service account from the GCP metadata server, as Basic (§11.1). Written `gcp: {}`. Not with another key of `auth`; refused on another format. |
+| `upstreams[].sumdb` | absolute `http(s)` URL | `https://sum.golang.org` when the host of `url` is `proxy.golang.org`, else unset | A `go` upstream's: the checksum database that its proxy repos answer for (http-routing.md, go, **Checksum database**); its name is the URL without the scheme. Unset: the upstream is asked, below its own URL. Refused on another format. |
 | `upstreams[].tokenRealmHosts` | list of host names | the vendor table's | An `oci` upstream's: the hosts besides its own that the realm of its bearer challenge may be on, over `https` (§11.1), as `registries[].tokenRealmHosts`. |
 | `upstreams[].dockerHub` | bool | `true` on `registry-1.docker.io` and `docker.io`, else `false` | An `oci` upstream's: it is Docker Hub or a mirror of it, and a path of one component is `library/<path>` (§11.7). |
 | `upstreams[].timeout` | duration | `30s` | Bounds the wait for the response headers (connecting and TLS at most 10 s each) and every wait for the next bytes of a body. `0s` means the default. |
@@ -549,12 +550,15 @@ chooses the upstream of a proxy repo and the members of a group; `manage` the re
 - **What is kept**: the URL a file was asked for, before redirects, without userinfo, query or
   fragment, becomes `lajstrom.origin.url`. A redirect's target, which may be a presigned URL, is
   never stored and never logged.
-- **Forwarded requests**: a request that only the upstream can answer (npm audit,
-  http-routing.md) is sent by the core as these rules say, below `upstreams[].url`, with what
+- **Forwarded requests**: a request that only the upstream can answer (npm audit, go's checksum
+  database, http-routing.md) is sent by the core as these rules say, below `upstreams[].url`, or
+  below `upstreams[].sumdb`, whose host is the operator's choice too and gets no credentials, with what
   the plugin chose of the client's request (layout.md, `Proxy.Forward`): its body, at most
   16 MiB, without the names `deny` refuses (§3), and a `Content-Type`, never a header the
   client sent. The answer is returned to that client and kept nowhere, bounded by
-  `maxMetadataSize`; an offline proxy (§4.4) sends nothing.
+  `maxMetadataSize`; an offline proxy (§4.4) sends nothing. A request that names a package
+  (`ForwardRequest.Name`) is `403` when `deny` refuses it, and through a group it goes to the proxy
+  members in order, and to none when the hosted member hides the name (§8.2).
 
 ### 9.3 Logs and audit
 

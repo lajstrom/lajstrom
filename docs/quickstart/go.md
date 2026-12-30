@@ -186,7 +186,7 @@ go env -w GONOSUMDB='example.com/*'
   Lajstrom does for a module it does not have. On a `403` or a `401` it stops, so a version that a
   policy refuses is not fetched from elsewhere.
 - **`GONOSUMDB`** names the private modules. For any other, the go command asks sum.golang.org for
-  the hash of a version that `go.sum` does not have yet, and tells it the module's name.
+  the hash of a version that `go.sum` does not have yet, and tells it the module's name (section 9).
 - **Not `GOPRIVATE`**: it sets `GONOPROXY` too, and the go command then goes to the Git server past
   Lajstrom.
 - **Credentials**: a line of `~/.netrc`, `machine art.example.com login deploy password <token>`; or
@@ -251,9 +251,23 @@ A version is new for 72 hours from when proxy.golang.org first had it, whatever 
 has. `go get …@latest` takes the newest version that is older, and one that is asked for by name is
 refused with the reason: `golang.org/x/text v0.45.0 is quarantined until …`.
 
-## What is not there
+## 9. The checksum database
 
-The checksum database is the next step of [#1497](https://github.com/lajstrom/lajstrom/issues/1497).
-Until then the go command asks sum.golang.org itself for a version that `go.sum` does not have yet. A
-build with a complete `go.sum` asks nothing. A machine without a way there needs `GONOSUMDB='*'` or
-`GOSUMDB=off` to add a version, and then takes the hash of what Lajstrom serves on trust.
+For a version that `go.sum` does not have yet, the go command looks its hash up in sum.golang.org. With
+the proxy or the group as its GOPROXY it does so through Lajstrom, which passes the signed answers on, so
+the machine needs no way there either. Leave `GOSUMDB` as it is and name your own modules in
+`GONOSUMDB`, which the public database does not have:
+
+```sh
+go env -w GONOSUMDB='example.com/*'
+```
+
+A module that `go/team` holds and `GONOSUMDB` does not name is refused, and its name is not sent
+on:
+
+```text
+index: not found: go/team holds "example.test/greet", and go/all sends nothing of it to an upstream (a private module belongs in GONOSUMDB)
+```
+
+An upstream other than proxy.golang.org is asked for the database itself; set `upstreams[].sumdb` for
+one that does not answer for it ([configuration.md](../configuration.md#upstreams)).

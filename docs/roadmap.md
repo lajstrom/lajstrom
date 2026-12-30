@@ -169,3 +169,7 @@ Two milestones after M4 are open on GitHub:
 - **M6 — rpm and OIDC**, after M5, no date yet: rpm hosted repos with a GPG-signed `repomd`
   (#64), OIDC login with groups from claims bound to roles (#69). Both are on `main`, and every
   issue of the milestone is closed.
+
+Go modules (#1497, [ADR 0041](adr/0041-go-modules-a-repo-is-a-goproxy.md)) are in no milestone: a
+repo is a `GOPROXY`, hosted, a proxy of proxy.golang.org or a group of both, with the checksum
+database passed through.

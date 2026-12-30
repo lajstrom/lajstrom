@@ -94,6 +94,25 @@ upstreams:
 	}
 }
 
+// TestChecksumDB: the checksum database of a go upstream is the one it names, sum.golang.org for
+// proxy.golang.org, and none for any other (docs/spec/http-routing.md, go).
+func TestChecksumDB(t *testing.T) {
+	for _, tt := range []struct {
+		u    Upstream
+		want string
+	}{
+		{Upstream{Format: FormatGo, URL: "https://proxy.golang.org/"}, "https://sum.golang.org"},
+		{Upstream{Format: FormatGo, URL: "https://PROXY.golang.org."}, "https://sum.golang.org"},
+		{Upstream{Format: FormatGo, URL: "https://proxy.golang.org/", SumDB: "https://sums.example/db"}, "https://sums.example/db"},
+		{Upstream{Format: FormatGo, URL: "https://goproxy.example/"}, ""},
+		{Upstream{Format: "npm", URL: "https://proxy.golang.org/"}, ""},
+	} {
+		if got := tt.u.ChecksumDB(); got != tt.want {
+			t.Errorf("ChecksumDB of %+v = %q, want %q", tt.u, got, tt.want)
+		}
+	}
+}
+
 // TestLoadUpstreamCloud: the cloud credentials of oci upstreams (docs/spec/proxy-and-group.md
 // §11.1), as they print.
 func TestLoadUpstreamCloud(t *testing.T) {
@@ -173,6 +192,20 @@ func TestLoadUpstreamErrors(t *testing.T) {
 				"upstreams[2].maxConcurrentTransits: only an upstream of format oci has it",
 				"upstreams[3].revalidateTimeout: must not be negative",
 				"upstreams[3].maxConcurrentTransits: must be -1 (no cap), 0 (no transit) or more",
+			},
+		},
+		{
+			name: "checksum databases",
+			file: `upstreams:
+  - {name: a, format: go, url: "https://proxy.golang.org", sumdb: "https://sum.golang.org"}
+  - {name: b, format: go, url: "https://b.example", sumdb: sum.golang.org}
+  - {name: c, format: go, url: "https://c.example", sumdb: "https://user@sum.example"}
+  - {name: d, format: npm, url: "https://d.example", sumdb: "https://sum.golang.org"}
+`,
+			want: []string{
+				"upstreams[1].sumdb: must be an absolute http(s) URL without credentials",
+				"upstreams[2].sumdb: must be an absolute http(s) URL without credentials",
+				"upstreams[3].sumdb: only an upstream of format go has it",
 			},
 		},
 		{

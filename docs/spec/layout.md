@@ -795,6 +795,8 @@ type Proxy interface {
     // 400, 413, 415 and 422 wrap ErrInvalid (the client's body refused); its 429 is an
     // *UnavailableError; a timeout ErrGatewayTimeout; anything else ErrBadGateway (§6). Not
     // cached, no audit row; logged and counted as every upstream request (operation forward).
+    // Of a group: its proxy members in order, until one does not answer ErrNotFound or
+    // ErrForbidden, and none when the hosted member hides req.Name (§8.2).
     Forward(ctx context.Context, repo index.Repo, req ForwardRequest) (*http.Response, error)
     // Denies reports whether the deny list of the proxy repo refuses name (§3), matched on
     // Key(name), or on name as it is when the format does not allow it, and the pattern: a
@@ -805,6 +807,8 @@ type Proxy interface {
 // ForwardRequest is what Proxy.Forward sends: each part chosen by the plugin, nothing copied
 // from the client's request.
 type ForwardRequest struct {
+    Name        string                      // the package the request names, if one: refused by deny, ErrForbidden, and nothing is sent
+    SumDB       string                      // go: the name of a checksum database, whose URL Path is relative to (upstreams[].sumdb, else sumdb/<SumDB>/ of the upstream); Path "supported" asks whether it is served
     Method      string                      // POST; "" means GET
     Path        string                      // relative to upstreams[].url, escaped, with its query: "-/npm/v1/security/advisories/bulk"; one that resolves outside the upstream's URL is an error
     ContentType string                      // of Body; "" for none

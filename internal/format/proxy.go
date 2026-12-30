@@ -304,6 +304,9 @@ type Proxy interface {
 	// 400, 413, 415 and 422 wrap ErrInvalid, the client's body refused; its 429 is an
 	// *UnavailableError; a timeout wraps ErrGatewayTimeout, anything else ErrBadGateway (§6).
 	// Nothing is cached and no audit row is written.
+	//
+	// Of a group, the request goes to its proxy members in order, until one does not answer
+	// ErrNotFound or ErrForbidden, and to none when the hosted member hides req.Name (§8.2).
 	Forward(ctx context.Context, repo index.Repo, req ForwardRequest) (*http.Response, error)
 
 	// Denies reports whether the deny list of the proxy repo refuses name (§3), matched on
@@ -316,6 +319,15 @@ type Proxy interface {
 // ForwardRequest is what Proxy.Forward sends to an upstream: each part is chosen by the plugin,
 // and nothing is copied from the client's request.
 type ForwardRequest struct {
+	// Name is the package that the request names, if one: a name that the deny list refuses is
+	// ErrForbidden, and nothing is sent (§3).
+	Name string
+	// SumDB is the name of a checksum database of go, whose URL Path is then relative to. An
+	// upstream with a database of its own (config.Upstream.ChecksumDB) answers for that one alone,
+	// and any other is index.ErrNotFound; without one, the request goes to sumdb/<SumDB>/<Path> of
+	// the upstream. Path "supported" asks whether the database is served, and an upstream with a
+	// database of its own is not asked.
+	SumDB string
 	// Method is the request's method, POST; "" means GET.
 	Method string
 	// Path is relative to upstreams[].url, escaped, with its query when it has one:

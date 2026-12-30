@@ -360,6 +360,10 @@ type Upstream struct {
 	// a larger one is not cached. Load sets DefaultUpstreamMaxMetadataSize when it is zero;
 	// negative is invalid.
 	MaxMetadataSize int64 `yaml:"maxMetadataSize"`
+	// SumDB is the URL of the checksum database whose requests the proxy repos of a go upstream
+	// answer from there, the database's name being the URL without its scheme; see ChecksumDB.
+	// Refused on another format.
+	SumDB string `yaml:"sumdb"`
 	// TokenRealmHosts are an oci upstream's host names, besides its own, that the realm of its
 	// bearer challenge may be on, over https, as Registry.TokenRealmHosts
 	// (docs/spec/proxy-and-group.md §11.1). Refused on another format.
@@ -379,9 +383,26 @@ type Upstream struct {
 // the distribution API (ADR 0018), which no plugin serves.
 const FormatOCI = "oci"
 
+// FormatGo is the format of the upstreams that have a checksum database (docs/spec/
+// http-routing.md, go).
+const FormatGo = "go"
+
 // FormatAPT is the format whose groups have hosted members only, any number of them: its plugin
 // renders a group's documents from their versions (docs/spec/proxy-and-group.md §8.6).
 const FormatAPT = "apt"
+
+// ChecksumDB returns the URL of the go upstream's checksum database: SumDB, or
+// https://sum.golang.org for the public proxy, proxy.golang.org, which does not answer for the
+// database itself. "" is an upstream that is asked below its own URL.
+func (u Upstream) ChecksumDB() string {
+	if u.SumDB != "" || u.Format != FormatGo {
+		return u.SumDB
+	}
+	if v, err := url.Parse(u.URL); err == nil && strings.EqualFold(strings.TrimSuffix(v.Hostname(), "."), "proxy.golang.org") {
+		return "https://sum.golang.org"
+	}
+	return ""
+}
 
 // DockerHubHost reports whether host is Docker Hub's registry: registry-1.docker.io or
 // docker.io, the hosts of the vendor table's realm auth.docker.io.
