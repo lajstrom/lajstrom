@@ -26,7 +26,7 @@ The kind is set when the repo is created; the one change is a proxy that becomes
 (§2.6), once and one way. A repo of any kind has the routes
 of its format: a client cannot tell a proxy or a group from a hosted repo. A format has the
 kinds `proxy` and `group` when its plugin provides the hooks of §10; in M4 that is npm; maven
-and pypi have both since #67 and #68.
+and pypi have both since #67 and #68, go since #1497.
 `oci` repos, which have no plugin, are `hosted`, `proxy` (§11) or `group` (§12): the facade
 serves their `/v2`.
 
@@ -237,7 +237,9 @@ bound a forwarded request: a name outside it is not mirrored, and is not private
 document as the plugin chose to keep it (§10), its `ETag` and `Last-Modified`, and `checked_at`,
 when the upstream last answered for it. A row is `present` (a document) or `absent` (the
 upstream answered `404` or `410`). It is fresh while `checked_at` plus the repo's current
-`metadataTTL` (`negativeTTL` for an absent row) is in the future.
+`metadataTTL` (`negativeTTL` for an absent row) is in the future. A document that the upstream
+never changes once it has it (`format.Unchanging`, §10: go's `.info` and `.mod` of a version) is
+fresh for a year instead, unless it was made stale (§4.3).
 
 ### 4.2 A read
 
@@ -295,7 +297,8 @@ A request for a file of a proxy repo, directly or through a group, runs these st
    checksums. A version it does not list, or a name it does not have, is `404`. A format whose
    upstream lists no files may have a document per file: maven's is the upstream's `.sha1` of
    the file, and a maven signature without one is listed all the same, without a checksum
-   (http-routing.md, maven, **Proxy**).
+   (http-routing.md, maven, **Proxy**). go's is the `.mod` of the version, and lists the zip
+   without a checksum, which the protocol does not have (there, go, **Proxy**).
 6. **The claim.** On one replica, concurrent misses of one artifact share one fetch. Across
    replicas, the fetch takes a `fetch_claims` row keyed by repo, package path and tag (the
    plugin's `EscapeName` and the profile's `Tag`). A fresh claim of another replica: the request
@@ -462,7 +465,8 @@ the first member's entry; format-level fields (npm's `dist-tags`) by the format'
 [http-routing.md](http-routing.md), npm, **Group**; maven: there, maven, **Group**; pypi: there,
 pypi, **Group**). Every link names the group. A name that no member has is `404`. The hosted
 member's document is the one its own URL serves, from its `index_cache` (under the scope of the
-name's key, or the plugin's `HostedScope` of it, §10); a proxy member's is the one of §7.
+name's key, or the plugin's `HostedScope` of it, §10), or the plugin's `HostedDocument` for a kind
+that `index_cache` does not keep (go's `.info` and `.mod`); a proxy member's is the one of §7.
 
 A file of `N` is served by the first member taking part that holds it, or, for a proxy member
 whose document lists it, fetched there (§5) and served. When the hosted member holds `N` and
@@ -565,7 +569,11 @@ This section describes what a plugin provides for `proxy` and `group`. The Go sh
 [layout.md](layout.md) §2, "Proxy and group repos": `format.Proxier` (#309), and
 `format.Grouper`, a `Proxier` with `MergeGroup` (#311), and `format.HostedScoper`, a `Grouper`
 whose hosted repos keep the document of a name under another scope than its key (pypi
-`simple/<project>`, #68); the write target is `format.WriteTarget`. The sketch they came from:
+`simple/<project>`, #68); the write target is `format.WriteTarget`. A plugin says more of its
+upstream or its repos with small interfaces of their own (#1497): `format.Unchanging`, the documents
+that do not change (§4.1); `format.Dater`, the document whose `Last-Modified` is when the upstream
+first had a version ([policy.md](policy.md) §4); `format.HostedDocumenter`, the documents of a
+hosted repo that are not in `index_cache` (§8.3). The sketch they came from:
 
 ```go
 // Proxier: a format with proxy and group repos.

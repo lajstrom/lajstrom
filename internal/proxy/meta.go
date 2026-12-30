@@ -9,9 +9,11 @@ import (
 	"io"
 	"time"
 
+	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/format"
 	"github.com/lajstrom/lajstrom/internal/index"
 	"github.com/lajstrom/lajstrom/internal/metrics"
+	"github.com/lajstrom/lajstrom/internal/policy"
 )
 
 // The results of lajstrom_proxy_documents_total.
@@ -30,7 +32,8 @@ const (
 // row has expired (§4.2), rendered with the plugin's RenderProxy and cached in index_cache under
 // the scope of the name's key. A name the upstream does not have is index.ErrNotFound. When the
 // upstream fails, the row is used however old; without one, the versions the repo holds are
-// rendered, and without those the upstream's failure is the error (§6). A group's document is
+// rendered, and without those the upstream's failure is the error (§6). A document that is one
+// version alone, which the policy refuses, is that refusal (format.Trimmer). A group's document is
 // its members' merged (groupDocument).
 func (c *Core) Document(ctx context.Context, repo index.Repo, name, kind string) (*index.Cache, error) {
 	if repo.Kind == index.KindGroup {
@@ -45,7 +48,15 @@ func (c *Core) Document(ctx context.Context, repo index.Repo, name, kind string)
 		return nil, err
 	}
 	upErr := c.refresh(ctx, p, name, key, kind)
-	return c.render(ctx, p, name, key, kind, upErr)
+	if err := c.date(ctx, p, name, key, kind); err != nil {
+		return nil, err
+	}
+	doc, err := c.render(ctx, p, name, key, kind, upErr)
+	var denied *policy.DeniedError
+	if errors.As(err, &denied) {
+		c.o.Policy.Refuse(ctx, policy.SurfaceFetch, denied, auth.PrincipalFrom(ctx))
+	}
+	return doc, err
 }
 
 // refresh brings the proxy_meta row of (key, kind) up to date as §4.2 says: a fresh row stays,
@@ -250,7 +261,11 @@ func (c *Core) renderOne(ctx context.Context, p *proxied, w index.Writer, name, 
 	if err != nil {
 		return nil, err
 	}
-	if kept, err = c.trim(ctx, w, p, view, name, key, kind, kept); err != nil {
+	kept, err = c.trim(ctx, w, p, view, name, key, kind, kept)
+	switch {
+	case errors.Is(err, policy.ErrDenied):
+		return nil, err
+	case err != nil:
 		return nil, fmt.Errorf("proxy: %s: trim %s of %q: %w", p.id(), kind, name, err)
 	}
 	doc, err := p.hooks.RenderProxy(ctx, p.repo, name, kind, kept, view.Reader(w), c.base(p.repo))

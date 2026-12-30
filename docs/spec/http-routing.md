@@ -834,8 +834,8 @@ Implements the [GOPROXY protocol](https://go.dev/ref/mod#goproxy-protocol) of th
 as the protocol escapes them, each capital written as `!` and its lowercase letter:
 `github.com/!azure/go-autorest`, `v1.0.0-!r!c1`. A path below `/go/<repo>/` that is none of these,
 a module path or a version that the go command does not take, and a capital that is not escaped,
-is `404`. Errors are `text/plain`, which the go command prints. Post-MVP: proxy repos, groups, and
-the checksum database (`/sumdb/…`, `404` now: the go command then asks sum.golang.org itself).
+is `404`. Errors are `text/plain`, which the go command prints. Post-MVP: the checksum database
+(`/sumdb/…`, `404` now: the go command then asks sum.golang.org itself).
 
 | Method and path | Meaning |
 | --- | --- |
@@ -867,6 +867,36 @@ go env -w GONOSUMDB='example.com/*'
 ```text
 machine art.example.com login deploy password <token>
 ```
+
+**Proxy** (ADR 0013, [proxy-and-group.md](proxy-and-group.md)). A proxy repo of go has the routes
+above but the `PUT`, `405`. Its upstream is a GOPROXY, `https://proxy.golang.org/` or another one:
+
+- `list`, `@latest`, `.info` and `.mod` are the upstream's documents, each cached under its kind:
+  the list as its valid versions, lowest first, the others as sent. The `.info` of a revision that
+  is no version (`main.info`) is the upstream's too. A list or an `@latest` is asked for again
+  after `metadataTTL`, and so is the `.info` of a branch; the `.info` and the `.mod` of a version
+  never change, and are asked for again after a year (proxy-and-group.md §4.1).
+- The zip is fetched on its first request, listed by the `.mod` of its version. A GOPROXY has no
+  checksum of a zip, so none is compared: the zip is read by the rules of a publish, but for its
+  entries for directories, which are taken, and its `go.mod` must be the `.mod` of the upstream,
+  else `502`. The go command checks it against `go.sum` or the checksum database.
+- A `go.mod` above 1 MiB is `502`: a repo holds none (manifest-profile.md §2).
+- The clock of a quarantine is the `Last-Modified` of the version's `.mod`, on proxy.golang.org
+  when it first had the version, and not the `Time` of the `.info`, the commit's, which an author
+  sets as they like (policy.md §4). An `@latest` whose version the policy refuses is `403` with the
+  reason and not `404`, after which the go command asks the next `GOPROXY`. The go command reads
+  `@latest` when the list has no version it can take.
+- Without the upstream, a version that the repo holds is answered from its index; the `Time` of its
+  `.info` is then the version's `created`.
+
+**Group** (ADR 0013, proxy-and-group.md §8). A group has the routes above:
+
+- `list` is the versions of the members that take part, lowest first; `@latest` the document of the
+  version that the go command would choose of theirs.
+- `.info` and `.mod` are the first member's that has the version, and the zip comes from there.
+- A module that the hosted member has hides the upstream's of the same path, unless `group.merge`
+  names it: a version it does not have is `404`, and nothing is asked upstream.
+- The `PUT` goes to the hosted member; its `Location` is below the group.
 
 ## 4. Management API `/api/v1`
 

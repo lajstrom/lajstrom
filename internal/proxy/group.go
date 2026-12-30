@@ -12,6 +12,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/format"
 	"github.com/lajstrom/lajstrom/internal/index"
 	"github.com/lajstrom/lajstrom/internal/oci/profile"
+	"github.com/lajstrom/lajstrom/internal/policy"
 )
 
 // grouped is a group repo with what serving it takes (docs/spec/proxy-and-group.md §8): its
@@ -129,7 +130,8 @@ func (c *Core) groupDocument(ctx context.Context, repo index.Repo, name, kind st
 // passBy sorts the error err of the member m's document of name (§8.1): fatal, the request's
 // end or the hosted member's failure, ends the answer; a member that does not have the name, or
 // whose lists refuse it, gives neither; a proxy member that failed is logged, and its error is
-// failed, the group's answer when no member has the name.
+// failed, the group's answer when no member has the name, and so is the policy's refusal of a
+// document that is one version alone.
 func (c *Core) passBy(ctx context.Context, g *grouped, m index.Repo, name, kind string, err error) (failed, fatal error) {
 	switch {
 	case ctx.Err() != nil:
@@ -138,6 +140,8 @@ func (c *Core) passBy(ctx context.Context, g *grouped, m index.Repo, name, kind 
 		return nil, nil
 	case m.Kind == index.KindHosted:
 		return nil, err
+	case errors.Is(err, policy.ErrDenied):
+		return err, nil
 	}
 	c.o.Log.WarnContext(ctx, "proxy: a member of a group failed for a document; the group answers without it",
 		"group", g.id(), "member", m.Format+"/"+m.Name, "name", name, "kind", kind, "error", err.Error())
@@ -161,11 +165,16 @@ func groupETag(repo index.Repo, docs []*index.Cache) *index.Cache {
 }
 
 // memberDocument is the document of kind of name of the member m of a group: the hosted
-// member's cached document of scope key, or of the plugin's HostedScope of it, or what Document
-// answers for a proxy member.
+// member's cached document of scope key, or of the plugin's HostedScope of it, or its
+// HostedDocument of a kind that is not cached, or what Document answers for a proxy member.
 func (c *Core) memberDocument(ctx context.Context, g *grouped, m index.Repo, name, key, kind string) (*index.Cache, error) {
 	if m.Kind == index.KindProxy {
 		return c.Document(ctx, m, name, kind)
+	}
+	if h, ok := g.hooks.(format.HostedDocumenter); ok {
+		if doc, ok, err := h.HostedDocument(ctx, m, name, kind, c.o.Index); ok || err != nil {
+			return doc, err
+		}
 	}
 	scope := format.IndexScope(key)
 	if s, ok := g.hooks.(format.HostedScoper); ok {

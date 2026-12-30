@@ -74,7 +74,7 @@ type UpstreamEntry struct {
 	// carries them; nil when it needs none.
 	Params map[string]string
 	// Published is the upstream's publish time of the version; zero when it gives none (ADR
-	// 0008, quarantine).
+	// 0008, quarantine), or gives it in the header of another document (Dater).
 	Published time.Time
 }
 
@@ -88,8 +88,9 @@ type UpstreamFile struct {
 	// hex. The strongest one is verified before the ingest; a file without one is refused, but
 	// an Unchecked one.
 	Checksums map[string]string
-	// Unchecked is a file without Checksums that the format takes unchecked (Unlisted): it is
-	// fetched as any other, bounded, and its Origin has no Checksum.
+	// Unchecked is a file without Checksums that the format takes unchecked (Unlisted; go, whose
+	// protocol has no checksum of a zip): it is fetched as any other, bounded, and its Origin has
+	// no Checksum.
 	Unchecked bool
 }
 
@@ -135,6 +136,18 @@ type Unlisted interface {
 	UnlistedEntry(ref ArtifactRef) (UpstreamEntry, bool)
 }
 
+// HostedDocumenter is implemented by a Grouper whose hosted repos answer documents that
+// index_cache does not keep (docs/spec/proxy-and-group.md §8.3; go: the .info and the .mod of a
+// version, each one row of the index): a group reads those of its hosted member here.
+type HostedDocumenter interface {
+	Grouper
+
+	// HostedDocument returns the document of kind of name of the hosted repo, read from st, with
+	// its SHA256 and RenderedAt; index.ErrNotFound when the repo does not have it. ok is false for
+	// a kind that the repo keeps in index_cache, which CachedDocument answers.
+	HostedDocument(ctx context.Context, repo index.Repo, name, kind string, st index.Reader) (doc *index.Cache, ok bool, err error)
+}
+
 // HostedScoper is implemented by a Grouper whose hosted repos render the document of a name
 // under another index_cache scope than its key (docs/spec/proxy-and-group.md §8.3): a group reads
 // its hosted member's document at HostedScope(Key(name)). Without it, the scope is the key.
@@ -173,8 +186,33 @@ type Adopter interface {
 type Trimmer interface {
 	Proxier
 	// Trim returns kept, the document of kind of name as ParseMetadata kept it, without the
-	// versions for which drop is true; kept as it is when it drops none.
+	// versions for which drop is true; kept as it is when it drops none. A document that is one
+	// version alone (go: @latest) gives an error wrapping ErrForbidden when drop is true for it,
+	// and the core answers the policy's refusal of that version, 403 with the reason.
 	Trim(name, kind string, kept []byte, drop func(version, variant string) bool) ([]byte, error)
+}
+
+// Dater is implemented by a plugin whose upstream does not date the versions in the document that
+// lists them, and says when it first had one in the Last-Modified of a document of that version
+// (docs/spec/policy.md §4; go: the .mod). The core takes that time as UpstreamEntry.Published of an
+// entry of the document, and in a repo with a quarantine it asks for the document of each version
+// that a list names, before it renders the list.
+type Dater interface {
+	Proxier
+
+	// DateKind returns the kind of the document whose Last-Modified dates the version.
+	DateKind(version, variant string) string
+}
+
+// Unchanging is implemented by a plugin with documents that an upstream never changes once it has
+// them (docs/spec/proxy-and-group.md §4.1; go: the .info and the .mod of a version). The core asks
+// for one again after a year, or when the upstream's file of it is gone, and not after
+// metadataTTL.
+type Unchanging interface {
+	Proxier
+
+	// Unchanged reports whether the documents of kind are such.
+	Unchanged(kind string) bool
 }
 
 // Prefetcher is implemented by a plugin whose proxy repos take a prefetch (docs/spec/

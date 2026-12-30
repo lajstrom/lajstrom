@@ -203,12 +203,19 @@ func (c *Core) base(repo index.Repo) string {
 	return strings.TrimSuffix(c.o.ExternalURL, "/") + "/" + repo.Format + "/" + repo.Name + "/"
 }
 
+// unchangedTTL is the metadataTTL of a document that the upstream never changes
+// (format.Unchanging). It ends, as that of a row that stale marks does.
+const unchangedTTL = 365 * 24 * time.Hour
+
 // fresh reports whether a proxy_meta row is used as it is at now: its checked_at plus the
-// repo's current TTL of its state is in the future (§4.1).
+// repo's current TTL of its state is in the future (§4.1), unchangedTTL for a document that does
+// not change.
 func (p *proxied) fresh(row *index.ProxyMeta, now time.Time) bool {
 	ttl := p.settings.MetadataTTL
 	if row.State == index.ProxyMetaAbsent {
 		ttl = p.settings.NegativeTTL
+	} else if u, ok := p.hooks.(format.Unchanging); ok && u.Unchanged(row.Kind) {
+		ttl = unchangedTTL
 	}
 	return now.Before(row.CheckedAt.Add(ttl))
 }

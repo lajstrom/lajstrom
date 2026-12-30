@@ -64,7 +64,8 @@ var errNoZip = fmt.Errorf("%w: the body is not a zip with a file in it", format.
 // (Inspect): the module path is in.Params[ParamName], the version in.Params[ParamVersion]. The
 // first call asks for the file back (format.ErrReadBack), the second reads it with readZip. The
 // manifest has the file layer titled <version>.zip and the metadata layer with the go.mod: the
-// zip's, else noGoMod's. The tag is profile.Tag(version, ""); created is now, in whole seconds.
+// zip's, else noGoMod's, which of a zip that a proxy fetched must be the upstream's .mod
+// (in.Params[paramUpstreamMod]). The tag is profile.Tag(version, ""); created is now, in whole seconds.
 // Errors wrap format.ErrInvalid, but format.ErrReadBack and a failure to read the file.
 func (Plugin) Build(ctx context.Context, repo index.Repo, in format.Upload) (*format.Built, error) {
 	if len(in.Files) != 1 {
@@ -84,6 +85,9 @@ func (Plugin) Build(ctx context.Context, repo index.Repo, in format.Upload) (*fo
 	}
 	goMod, err := goModOf(ctx, f, m, in.Origin == nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkUpstreamMod(m, goMod, in.Params[paramUpstreamMod]); err != nil {
 		return nil, err
 	}
 	md, err := json.Marshal(metadata{GoMod: string(goMod)})

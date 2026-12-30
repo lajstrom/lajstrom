@@ -209,8 +209,51 @@ It is gone from the list and from `@latest`. Those who have it in their module c
 tell people to leave a version that is out, publish a newer one whose `go.mod` has a
 [`retract` directive](https://go.dev/ref/mod#go-mod-file-retract): the go command reads it.
 
+## 8. Public modules: a proxy, and one URL for both
+
+A proxy repo fetches public modules on their first request and keeps them in the registry. Its
+upstream is the operator's, in the [configuration](../configuration.md#upstreams) of the server:
+
+```yaml
+upstreams:
+  - name: golang
+    format: go
+    url: https://proxy.golang.org/
+```
+
+A group is one URL for the private repo and the proxy:
+
+```sh
+curl -s -u "$u" -H 'Content-Type: application/json' http://localhost:8080/api/v1/repos \
+  -d '{"format": "go", "name": "golang", "registry": "local", "kind": "proxy", "upstream": {"name": "golang"}}'
+curl -s -u "$u" -H 'Content-Type: application/json' http://localhost:8080/api/v1/repos \
+  -d '{"format": "go", "name": "all", "kind": "group", "group": {"members": ["team", "golang"]}}'
+```
+
+The machines then have one proxy and no `direct`, and need no way to the internet or to Git for the
+modules:
+
+```sh
+go env -w GOPROXY=https://art.example.com/go/all
+```
+
+A module that `go/team` has hides the public one of the same path, so nobody can publish a newer
+version of yours elsewhere and have it taken. A `PUT` to the group goes to `go/team`.
+
+A quarantine keeps new versions of public modules out of builds for a while:
+
+```sh
+curl -s -u "$u" -H 'Content-Type: application/json' -X PATCH http://localhost:8080/api/v1/repos/go/golang \
+  -d '{"policy": {"quarantineNewVersions": "72h"}}'
+```
+
+A version is new for 72 hours from when proxy.golang.org first had it, whatever date its commit
+has. `go get …@latest` takes the newest version that is older, and one that is asked for by name is
+refused with the reason: `golang.org/x/text v0.45.0 is quarantined until …`.
+
 ## What is not there
 
-A proxy of proxy.golang.org, a group of a hosted and a proxy repo, and the checksum database are
-the next steps of [#1497](https://github.com/lajstrom/lajstrom/issues/1497). Until then, put
-proxy.golang.org after the repo in `GOPROXY`, as in section 6.
+The checksum database is the next step of [#1497](https://github.com/lajstrom/lajstrom/issues/1497).
+Until then the go command asks sum.golang.org itself for a version that `go.sum` does not have yet. A
+build with a complete `go.sum` asks nothing. A machine without a way there needs `GONOSUMDB='*'` or
+`GOSUMDB=off` to add a version, and then takes the hash of what Lajstrom serves on trust.

@@ -140,13 +140,18 @@ func documentPath(path, kind string) string {
 	return p + "/@v/" + v + "." + prefix
 }
 
-// listOf is a list document: the versions one per line, lowest first, each once and without the
-// pseudo-versions, which the protocol leaves out.
+// listOf is the list document of a hosted repo: the versions one per line, lowest first, each once
+// and without the pseudo-versions, which the protocol leaves out.
 func listOf(versions []string) []byte {
 	names := slices.DeleteFunc(slices.Clone(versions), module.IsPseudoVersion)
 	semver.Sort(names)
+	return lines(slices.Compact(names))
+}
+
+// lines returns the versions one per line, never nil.
+func lines(versions []string) []byte {
 	var b strings.Builder
-	for _, v := range slices.Compact(names) {
+	for _, v := range versions {
 		b.WriteString(v)
 		b.WriteByte('\n')
 	}
