@@ -263,6 +263,9 @@ func (c *Core) entry(ctx context.Context, p *proxied, a artifact) (*format.Upstr
 		}
 		for _, f := range e.Files {
 			if f.Name == a.ref.File {
+				if e.Published.IsZero() {
+					parsed.Entries[i].Published = c.dateOf(p, row, e.Version, e.Variant)
+				}
 				return &parsed.Entries[i], row, nil
 			}
 		}

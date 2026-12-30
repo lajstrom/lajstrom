@@ -30,7 +30,7 @@ func (c *Core) decideEntry(ctx context.Context, p *proxied, a artifact, entry *f
 	}
 	s := policy.Subject{Repo: p.repo, Name: a.ref.Name, Version: a.ref.Version, Variant: a.ref.Variant, Published: entry.Published}
 	if s.Published.IsZero() && policy.Quarantine(p.repo) > 0 {
-		s.Published = c.seen(ctx, c.o.Index, p, a.key, a.ref.Version, a.ref.Variant)
+		s.Published = c.seen(ctx, c.o.Index, p, a.key, a.ref.Version, a.ref.Variant, time.Time{})
 	}
 	return c.decide(ctx, surface, s)
 }
@@ -46,10 +46,14 @@ func (c *Core) decide(ctx context.Context, surface string, s policy.Subject) err
 }
 
 // seen returns the first time the repo of p saw the version in its upstream's document, the
-// policy_seen row it writes when there is none (docs/spec/policy.md §4); zero when the row
-// cannot be written, which makes the clock now.
-func (c *Core) seen(ctx context.Context, w index.Writer, p *proxied, key, version, variant string) (t time.Time) {
-	row := index.PolicySeen{RepoID: p.repo.ID, Name: key, Version: version, Variant: variant, SeenAt: c.o.Now()}
+// policy_seen row it writes when there is none (docs/spec/policy.md §4): at, when the upstream
+// first had it, or now for a zero at; zero when the row cannot be written, which makes the clock
+// now.
+func (c *Core) seen(ctx context.Context, w index.Writer, p *proxied, key, version, variant string, at time.Time) (t time.Time) {
+	if at.IsZero() {
+		at = c.o.Now()
+	}
+	row := index.PolicySeen{RepoID: p.repo.ID, Name: key, Version: version, Variant: variant, SeenAt: at}
 	if err := w.PutPolicySeen(ctx, &row); err != nil {
 		c.o.Log.WarnContext(ctx, "proxy: the first sight of a version not recorded", "repo", p.id(), "name", key,
 			"version", version, "error", err.Error())
@@ -61,7 +65,8 @@ func (c *Core) seen(ctx context.Context, w index.Writer, p *proxied, key, versio
 // trim returns kept, the document of kind of name, without the versions view refuses, when the
 // plugin of p trims documents (format.Trimmer); kept as it is otherwise. A version the repo holds
 // is decided on its row (its digest and created_at), another on its entry of kept, whose clock is
-// its publish time, else the policy_seen row that w writes for it.
+// its publish time, else its policy_seen row, which w writes when date wrote none. For a document
+// that is one version alone, which view refuses, the error is that refusal.
 func (c *Core) trim(ctx context.Context, w index.Writer, p *proxied, view *policy.View, name, key, kind string, kept []byte) ([]byte, error) {
 	t, ok := p.hooks.(format.Trimmer)
 	if view == nil || kept == nil || !ok {
@@ -80,18 +85,24 @@ func (c *Core) trim(ctx context.Context, w index.Writer, p *proxied, view *polic
 		published[[2]string{e.Version, e.Variant}] = e.Published
 	}
 	quarantine := policy.Quarantine(p.repo) > 0
-	return t.Trim(name, kind, kept, func(version, variant string) bool {
+	var refusal error
+	out, err := t.Trim(name, kind, kept, func(version, variant string) bool {
 		s := policy.Subject{Repo: p.repo, Name: name, Version: version, Variant: variant}
 		if v, ok := held[[2]string{version, variant}]; ok {
 			s.Digest, s.Published = v.Digest, v.CreatedAt
 		} else {
 			s.Published = published[[2]string{version, variant}]
 			if s.Published.IsZero() && quarantine {
-				s.Published = c.seen(ctx, w, p, key, version, variant)
+				s.Published = c.seen(ctx, w, p, key, version, variant, time.Time{})
 			}
 		}
-		return !view.Decide(s).Allowed()
+		refusal = policy.Refusal(s, view.Decide(s))
+		return refusal != nil
 	})
+	if refusal != nil && errors.Is(err, format.ErrForbidden) {
+		return nil, refusal
+	}
+	return out, err
 }
 
 // heldVersions returns the versions of name the repo of p holds, by version and variant.

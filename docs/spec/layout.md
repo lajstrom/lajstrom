@@ -626,13 +626,13 @@ type UpstreamEntry struct {
     Version, Variant string
     Files     []UpstreamFile                // what one fetch downloads (npm: the tarball), in the order Build takes them
     Params    map[string]string             // the Upload.Params Build needs for the artifact, as a client's upload carries them
-    Published time.Time                     // the upstream's publish time; zero when none (ADR 0008, quarantine)
+    Published time.Time                     // the upstream's publish time; zero when none (ADR 0008, quarantine), or in the header of another document (Dater)
 }
 type UpstreamFile struct {
     Name      string                        // UploadedFile.Name, and the name of the files row
     URL       string                        // absolute, or relative to upstreams[].url
     Checksums map[string]string             // sha512, sha256, sha1 → lowercase hex; the strongest is verified
-    Unchecked bool                          // no Checksums: the format takes the file unchecked (Unlisted)
+    Unchecked bool                          // no Checksums: the format takes the file unchecked (Unlisted; go's zips)
 }
 type ArtifactRef struct {
     Name, Version, Variant string           // the package name as the format spells it, the version, the variant ("" when none)
@@ -652,6 +652,17 @@ type Grouper interface {
     // (pypi); a member's links are under its own base, or relative. docs has at least one
     // element. The Document's Kind is kind.
     MergeGroup(ctx context.Context, group index.Repo, name, kind string, docs []MemberDocument, base string) (Document, error)
+}
+
+// HostedDocumenter is implemented by a Grouper whose hosted repos answer documents that
+// index_cache does not keep (§8.3, #1497; go: the .info and the .mod of a version): a group reads
+// those of its hosted member here.
+type HostedDocumenter interface {
+    Grouper
+    // HostedDocument returns the document of kind of name of the hosted repo, read from st, with
+    // its SHA256 and RenderedAt; index.ErrNotFound when the repo does not have it. ok is false
+    // for a kind that the repo keeps in index_cache, which CachedDocument answers.
+    HostedDocument(ctx context.Context, repo index.Repo, name, kind string, st index.Reader) (doc *index.Cache, ok bool, err error)
 }
 
 // HostedScoper is implemented by a Grouper whose hosted repos render the document of a name
@@ -678,6 +689,26 @@ type Unlisted interface {
     // file the format does not take so. The core then fetches the file as any other, bounded,
     // without a check, and Origin.Checksum is "".
     UnlistedEntry(ref ArtifactRef) (UpstreamEntry, bool)
+}
+
+// Dater is implemented by a Proxier whose upstream does not date the versions in the document
+// that lists them, and says when it first had one in the Last-Modified of a document of that
+// version (policy.md §4, #1497; go: the .mod). The core takes that time as Published of an entry
+// of the document, and in a repo with a quarantine asks for the document of each version that a
+// list names, before it renders the list.
+type Dater interface {
+    Proxier
+    // DateKind returns the kind of the document whose Last-Modified dates the version.
+    DateKind(version, variant string) string
+}
+
+// Unchanging is implemented by a Proxier with documents that an upstream never changes once it
+// has them (§4.1, #1497; go: the .info and the .mod of a version). The core asks for one again
+// after a year, or when the upstream's file of it is gone, and not after metadataTTL.
+type Unchanging interface {
+    Proxier
+    // Unchanged reports whether the documents of kind are such.
+    Unchanged(kind string) bool
 }
 
 // Adopter is implemented by a Proxier whose proxy repos may become hosted repos (§2.6, #441).
@@ -2270,7 +2301,9 @@ The contract packages grow these, each nil or absent for no policy:
   (`format.CheckVersion`, which writes the audit row of a refusal); `format.VersionSubject`
   makes the subject of a version.
 - `format.VersionComparer`, a `Plugin` with `CompareVersions(a, b string) (int, error)` (npm,
-  maven, pypi, apt, rpm); `format.Trimmer`, a `Proxier` with `Trim` (proxy-and-group.md §10; npm);
+  maven, pypi, apt, rpm); `format.Trimmer`, a `Proxier` with `Trim` (proxy-and-group.md §10; npm,
+  go), whose error wrapping `format.ErrForbidden`, for a document that is one refused version alone,
+  is the policy's refusal of that version;
   `format.Locator`, a `Plugin` with `DownloadPrefix(repo index.Repo, name, version string)
   (string, bool)`, the path of policy.md §8 (pypi, maven, npm).
 - `index.PolicyRule`, `index.Verdict`, `index.VerdictFilter`, `index.PolicySeen`;

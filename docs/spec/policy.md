@@ -149,10 +149,19 @@ the clock plus the duration. The clock is the earliest of:
    the fetch otherwise (manifest-profile.md §3.1);
 2. the upstream's publish time, where the upstream's document gives one
    (`format.UpstreamEntry.Published`: npm `time.<version>`; pypi the earliest PEP 700
-   `upload-time` of the version's files; maven none);
+   `upload-time` of the version's files; maven none; go the `Last-Modified` of the version's
+   `.mod`, below);
 3. the first time the repo saw the version in its upstream's document: a `policy_seen` row,
    written by the proxy core when it parses a document of a repo with a quarantine, for each
    version without a publish time.
+
+Where the upstream dates a version in the header of a document of that version (`format.Dater`,
+go), the core asks for that document of each version that a list names and that has no clock yet,
+16 at a time, before it renders the list, and writes what it learns to `policy_seen`: the first
+list of a module with 2000 versions takes some 5 s, the next one asks for the new versions alone. A
+version whose document has no such header, or is not there, or whose repo is offline, is seen now.
+Another failure of the upstream is the answer of the request (`502`, `504`), and writes no row: now
+would be a quarantine for its whole duration. A `Last-Modified` in the future counts as none.
 
 Without any of them the clock is now. The earliest, so that a version fetched once its
 quarantine is over, whose `created_at` is then the time of that fetch, is not quarantined again.
@@ -214,7 +223,9 @@ A proxy's document (proxy-and-group.md §7) is rendered from the upstream's docu
 `proxy_meta` keeps it, and from the versions the repo holds: the core passes the held versions
 through the view, and the kept document through the plugin's `format.Trimmer`, which leaves out
 the versions whose decision is not `allow`. A plugin without a `Trimmer` renders the upstream's
-versions as they are, and their files are `403` (§6.2).
+versions as they are, and their files are `403` (§6.2). A document that is one version alone (go's
+`@latest`) cannot leave it out: it is `403` with the reason, audited as a refused fetch, and a group
+answers it when no other member has the document.
 
 ### 6.2 Downloads
 
