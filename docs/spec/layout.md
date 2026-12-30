@@ -26,6 +26,7 @@ internal/format/maven/        maven plugin: coordinates, POM, sessions, maven-me
 internal/format/npm/          npm plugin: packuments, publish, dist-tags journal, proxy and group hooks, audit
 internal/format/rpm/          rpm plugin: header parsing, repodata (repomd, primary, filelists, other), signed repomd, Packages routes
 internal/format/terraform/    terraform plugin: module registry protocol (discovery, versions, download), archive checks, signed archive URLs, publish
+internal/format/gomod/        go plugin: the GOPROXY protocol, module zips and their go.mod, publish; not named go, a keyword
 internal/format/formattest/   test doubles: Fake plugin, partial index.Store; imported only by tests
 internal/oci/profile/         media types, annotations, Escape/EscapeComponent, manifest build+validate, the change of an
                               encrypted manifest and its undoing (pure)
@@ -83,7 +84,7 @@ internal/attest/              the verification of attachments (#89): the trust o
 internal/webhook/             webhooks (webhooks.md): events written in the audit row's transaction, their delivery
                               by the workers of every replica (signature, retries, egress.Guard), the management service
 internal/metrics/             the Prometheus collectors (fixed labels) and the handler of the metrics listener
-internal/testutil/            fixture builders, in memory: .deb, .dsc + source tarballs, .rpm, .whl/sdist, .jar + POM, npm tarball, archives, bombs, fuzz seeds
+internal/testutil/            fixture builders, in memory: .deb, .dsc + source tarballs, .rpm, .whl/sdist, .jar + POM, npm tarball, Go module zip, archives, bombs, fuzz seeds
 internal/version/             build information (version, commit, date), set with -ldflags; /-/version
 deploy/compose/               dev stack: zot, distribution, postgres; lajstrom.example.yaml
 docs/                         architecture, specs, ADRs, plan, registries (spike results), quickstarts
@@ -2537,6 +2538,7 @@ license policy). Prefer the standard library.
 | Compression | `github.com/klauspost/compress` (zstd, gzip), `github.com/ulikunitz/xz` | BSD-3 / Apache-2.0 |
 | AWS (ECR adapter, KMS keys) | `github.com/aws/aws-sdk-go-v2` (`ecr`; `config` for the credential chain; `aws/signer/v4`, the SigV4 of the KMS client of `internal/keys/awskms`, which needs no `service/kms`: ADR 0020), `github.com/aws/smithy-go` (its API errors) | Apache-2.0 |
 | Metrics | `github.com/prometheus/client_golang`; `github.com/prometheus/client_model` in tests | Apache-2.0 |
+| Go modules (paths, versions, `go.mod`, #1497) | `golang.org/x/mod` (`module`, `semver`, `modfile`), of the Go project: the rules the go command itself applies. In the module graph already; only `internal/format/gomod` imports it | BSD-3 |
 | Tests | `testing` + `github.com/google/go-cmp`; `github.com/stretchr/testify` acceptable | BSD-3 / MIT |
 | JWE (the wrapped keys of encrypted repos, #114) | `github.com/go-jose/go-jose/v4`, in the module graph already (sigstore-go and grpc require it): no new module. Only `internal/blobcrypt` imports it. The blob cipher is the standard library's (ADR 0009, Amendment) | Apache-2.0 |
 | Sigstore verification (keyless attachments, #89) | `github.com/sigstore/sigstore-go` (v1.4.0, 2026-10-29) and what it brings: `sigstore/protobuf-specs`, `sigstore/sigstore`, `sigstore/rekor`, `sigstore/rekor-tiles/v2`, `sigstore/timestamp-authority/v2`, `theupdateframework/go-tuf/v2`, `in-toto/in-toto-golang`, `in-toto/attestation`, `secure-systems-lab/go-securesystemslib`, `google/certificate-transparency-go`, `transparency-dev/*`, `digitorus/timestamp`, the `go-openapi` modules of Rekor's client types, `google.golang.org/protobuf` and `grpc`. Only `internal/attest` imports it (and the `trusted-root` command its `tuf` and `root`). Approved by the maintainer on 2026-11-14 (#89, option A) | Apache-2.0; its tree Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause (`make licenses`) |

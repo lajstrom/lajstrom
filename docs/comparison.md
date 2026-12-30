@@ -298,8 +298,8 @@ the others compare. Not every point is unique to Lajstrom, and each says so wher
 
 ## 4. Where Lajstrom is not the right choice today
 
-- **You need many formats.** Lajstrom has 6 (raw, pypi, apt, maven, npm, rpm) and OCI artifacts.
-  It has no terraform, go, cargo, nuget, gems or conda. A Helm chart goes into an `oci` repo as
+- **You need many formats.** Lajstrom has 9 (raw, pypi, apt, maven, npm, rpm, terraform, conan, go) and OCI
+  artifacts. It has no cargo, nuget, gems or conda. A Helm chart goes into an `oci` repo as
   an OCI artifact; no `index.yaml` repository is served, and `helm` itself is not in the tests.
   Artifact Keeper has 45+, Artifactory 40+ in its paid editions, Cloudsmith 33, Nexus about 25,
   OpenArtifact, Gitea and Forgejo 23 each, ProGet about 22, NORA 17 (see the matrix).
@@ -421,7 +421,8 @@ Hub, ghcr.io and quay.io ([#442]) and the live ECR measurements ([#19]); so did 
 | Read-only web UI | in progress in [lajstrom-ui](https://github.com/lajstrom/lajstrom-ui) | [#70] |
 | pypi and maven proxy and group repos | post-MVP, not scheduled | [#67], [#68] |
 | Helm chart | in the repository ([deploy/helm.md](deploy/helm.md)), published with each release from v0.1.0 as `oci://ghcr.io/lajstrom/charts/lajstrom` | [#82] |
-| Go modules, cargo, NuGet | on demand: no issue yet; open one with the use case | none |
+| Go modules | a hosted repo works; proxy and group repos and the checksum database are the next steps ([ADR 0041](adr/0041-go-modules-a-repo-is-a-goproxy.md)) | [#1497](https://github.com/lajstrom/lajstrom/issues/1497) |
+| cargo, NuGet | on demand: no issue yet; open one with the use case | none |
 
 ## 7. Who it fits
 

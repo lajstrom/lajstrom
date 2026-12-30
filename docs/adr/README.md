@@ -87,3 +87,4 @@ request labelled `contract`. Typos and broken links may be fixed in place.
 | [0038](0038-telling-the-second-admin.md) | Telling the second admin: webhook events of a request's life, a count for admins | proposed |
 | [0039](0039-browsing-what-an-artifact-holds.md) | Browsing what an artifact holds: its layers, and each file in them | accepted |
 | [0040](0040-conan2-hosted-repositories.md) | Conan 2 hosted repositories: immutable recipe and binary revisions in OCI | accepted |
+| [0041](0041-go-modules-a-repo-is-a-goproxy.md) | Go modules: a repo is a GOPROXY, the publish a PUT of the module zip | proposed |
