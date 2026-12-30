@@ -827,6 +827,47 @@ module "vpc" {
 }
 ```
 
+### go (#1497, ADR 0041)
+
+Implements the [GOPROXY protocol](https://go.dev/ref/mod#goproxy-protocol) of the go command, with
+`/go/<repo>` as its base URL, and a publish. `<module>` is a module path and `<version>` a version
+as the protocol escapes them, each capital written as `!` and its lowercase letter:
+`github.com/!azure/go-autorest`, `v1.0.0-!r!c1`. A path below `/go/<repo>/` that is none of these,
+a module path or a version that the go command does not take, and a capital that is not escaped,
+is `404`. Errors are `text/plain`, which the go command prints. Post-MVP: proxy repos, groups, and
+the checksum database (`/sumdb/…`, `404` now: the go command then asks sum.golang.org itself).
+
+| Method and path | Meaning |
+| --- | --- |
+| `GET /go/<repo>/<module>/@v/list` | `read`. The versions of the module, one per line, by SemVer precedence, lowest first, without pseudo-versions; empty when it has only those. `text/plain; charset=UTF-8`, from `index_cache`. `404` for a module the repo does not have |
+| `GET /go/<repo>/<module>/@latest` | `read`. The `.info` of the highest release, else of the highest pre-release, else of the highest pseudo-version, from `index_cache` |
+| `GET /go/<repo>/<module>/@v/<version>.info` | `read`. `{"Version":"v1.2.0","Time":"2026-12-30T10:00:00Z"}`, `application/json`; `Time` is when the version was published. A revision that is no version (`main.info`) is `404`: a hosted repo has no branches |
+| `GET /go/<repo>/<module>/@v/<version>.mod` | `read`. The `go.mod` of the version, from its metadata layer (manifest-profile.md §2); `text/plain; charset=UTF-8` |
+| `GET /go/<repo>/<module>/@v/<version>.zip`, `HEAD` | `read`. The module zip, `application/zip`, through the shared blob handler (§2): `Range`, an `ETag` of its digest, a redirect to the registry's storage where the policy allows it, `Docker-Content-Digest` the digest of the manifest |
+| `PUT /go/<repo>/<module>/@v/<version>.zip` | `write`. One module zip (body), streamed into the registry (ADR 0014). `201` with `Location` (the path of the zip), `Docker-Content-Digest` and `{"module","version","digest","tag"}`; the same bytes again are `201` with the same digest, other bytes under the version `409`. `400` for a zip that the go command would refuse as this version (manifest-profile.md §2), and for one with entries for directories, on which `go mod verify` fails: `zip -d <the zip> '*/'` takes them out. `413` above the repo's `policy.maxFileSize` |
+
+`.info` and `.mod` are answered for a version that the policy refuses too: the go command asks for
+them before the zip, whose `403` has the reason ([policy.md](policy.md) §5). It is out of `list`
+and `@latest`.
+
+A version is immutable while it exists. It is deleted as in every format: `DELETE
+/api/v1/repos/go/<repo>/packages/<module, its slashes %2F>/versions/<version>`, or the `DELETE` of
+its manifest on `/v2`. `oras push` to `/v2/go/<repo>/<package path>:<tag>` with the go profile
+works too; the package path of a module with capitals is in manifest-profile.md §4.1.
+
+Client config: the repo as `GOPROXY`, the private modules in `GONOSUMDB`, which keeps their names
+from the public checksum database, and a personal access token or a deploy token with `read` in
+`.netrc`. The go command sends credentials over https only.
+
+```sh
+go env -w GOPROXY=https://art.example.com/go/team,https://proxy.golang.org,direct
+go env -w GONOSUMDB='example.com/*'
+```
+
+```text
+machine art.example.com login deploy password <token>
+```
+
 ## 4. Management API `/api/v1`
 
 JSON, bearer (PAT) or Basic, or `DPoP` with the token of a web UI's sign-in (below). Shapes are in [api.md](../api.md) and `internal/api/openapi.yaml`;

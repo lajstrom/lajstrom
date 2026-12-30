@@ -17,6 +17,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/format"
 	_ "github.com/lajstrom/lajstrom/internal/format/deb" // the plugins register themselves
+	_ "github.com/lajstrom/lajstrom/internal/format/gomod"
 	_ "github.com/lajstrom/lajstrom/internal/format/maven"
 	"github.com/lajstrom/lajstrom/internal/format/npm"
 	_ "github.com/lajstrom/lajstrom/internal/format/pypi"
@@ -163,6 +164,17 @@ var denialRequests = []denialRequest{
 	{method: http.MethodGet, format: "terraform", path: "vpc/aws/1.0.0/vpc-aws-1.0.0.tar.gz?token=x"},
 	{method: http.MethodPut, format: "terraform", path: "vpc/aws/1.0.0", body: "not a module"},
 	{method: http.MethodPut, format: "terraform", path: "v.pc/AWS/v1", body: "not a module"},
+
+	{method: http.MethodGet, format: "go", path: "example.com/lib/@v/list"},
+	{method: http.MethodGet, format: "go", path: "example.com/lib/@latest"},
+	{method: http.MethodGet, format: "go", path: "example.com/lib/@v/v1.0.0.info"},
+	{method: http.MethodGet, format: "go", path: "example.com/lib/@v/v1.0.0.mod"},
+	{method: http.MethodGet, format: "go", path: "example.com/lib/@v/v1.0.0.zip"},
+	{method: http.MethodHead, format: "go", path: "example.com/lib/@v/v1.0.0.zip"},
+	{method: http.MethodGet, format: "go", path: "example.com/Lib/@v/1.zip"},
+	{method: http.MethodGet, format: "go", path: "nothing"},
+	{method: http.MethodPut, format: "go", path: "example.com/lib/@v/v1.0.0.zip", body: "not a zip"},
+	{method: http.MethodPut, format: "go", path: "nothing", body: "not a zip"},
 
 	{method: http.MethodGet, format: "npm", path: "lodash"},
 	{method: http.MethodHead, format: "npm", path: "lodash"},

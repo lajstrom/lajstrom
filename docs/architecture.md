@@ -7,7 +7,7 @@
 
 Lajstrom is an artifact registry on top of any OCI registry. *Lajstrom* is Hungarian for
 "register, inventory": we keep the inventory, the warehouse belongs to someone else. apt, rpm,
-maven, pypi, npm, terraform and raw files for ordinary clients. The bytes live only in the backend
+maven, pypi, npm, terraform, go and raw files for ordinary clients. The bytes live only in the backend
 registry: ECR, docker distribution, Harbor, Zot, GHCR. We own the protocols, the index and the
 permissions, and not a single blob.
 
@@ -32,7 +32,7 @@ permissions, and not a single blob.
 flowchart TB
   subgraph clients["Clients"]
     direction LR
-    proto["Protocol clients, no plugins<br/>apt · dnf · mvn/gradle · pip/twine · npm · terraform · curl"]
+    proto["Protocol clients, no plugins<br/>apt · dnf · mvn/gradle · pip/twine · npm · terraform · go · curl"]
     native["OCI-native clients<br/>helm · oras · tofu · cosign · flux"]
     ui["lajstrom-ui* (separate repo, static bundle, any origin) · CLI · CI jobs"]
   end
@@ -41,7 +41,7 @@ flowchart TB
 
   subgraph front["Protocol frontends (read-mostly emulation)"]
     direction LR
-    fe["apt · rpm · maven · pypi · npm · tf* · go* · cargo* · nuget* · raw<br/>GET: index from cache, file by digest from the registry<br/>PUT (mvn deploy, twine, curl -T): the same ingest as oras push"]
+    fe["apt · rpm · maven · pypi · npm · tf* · go · cargo* · nuget* · raw<br/>GET: index from cache, file by digest from the registry<br/>PUT (mvn deploy, twine, curl -T): the same ingest as oras push"]
   end
   facade["OCI facade · /v2/<br/>token endpoint: bearer with scopes from RBAC<br/>manifest/blob: proxy to the backend registry<br/>PUT manifest → hook → format plugin<br/>blob GET → 307 to the registry's presigned URL"]
   api["API<br/>/api/v1 REST · OIDC login · audit"]
@@ -56,7 +56,7 @@ flowchart TB
     reindex["Reindex / reconcile<br/>listRepos → tags/list → manifests<br/>upsert from annotations, remove orphans<br/>catches writes that bypassed us"]
     retention["Delete<br/>a version through the API, audited<br/>retention: an external scheduler runs<br/>lajstrom admin retention<br/>blob GC is the registry's job"]
     keys["Keys · audit · events<br/>GPG key per repo, later KMS<br/>cosign signatures and SBOM via referrers<br/>audit log · webhooks"]
-    plugins["Format plugins, in-process Go<br/>apt · rpm · maven · pypi · npm · tf* · go* · cargo* · nuget* · raw<br/>interface: Name · ArtifactType · EscapeName · Validate · Build · Routes · RenderIndex<br/>oci repos: pass-through in the facade, no plugin, no index"]
+    plugins["Format plugins, in-process Go<br/>apt · rpm · maven · pypi · npm · tf* · go · cargo* · nuget* · raw<br/>interface: Name · ArtifactType · EscapeName · Validate · Build · Routes · RenderIndex<br/>oci repos: pass-through in the facade, no plugin, no index"]
   end
 
   upstream["Upstream (external)<br/>npmjs · Docker Hub, ghcr.io, quay.io and other OCI registries · Maven Central* · PyPI* · deb/rpm mirrors* · registry.terraform.io*"]
@@ -312,7 +312,7 @@ that lacks referrers the audit log has as pushed (#628).
 | Backend registry | blobs, manifests, tags, referrers; GC, replication, HA, encryption, IAM, quotas, size limits | No filestore, no clustering, no content backups of our own. Cross-region replication is ECR configuration, not our feature. |
 | Our code | router, protocol frontends, OCI facade, ingest, index rendering and signing, RBAC and tokens, proxy and group, delete (retention is a client of it, #72), audit, registry provider; the UI is a separate repo, lajstrom-ui | Everything about the meaning of bytes and about permissions. One Go binary plus a database. |
 | Index DB | derived: packages, versions, files, index_cache, proxy metadata. Control plane: repos, users, tokens, bindings, sessions, audit | The derived part can be lost and rebuilt. The control plane is small and backed up, with the database or as a snapshot in the registry (`lajstrom admin snapshot`, #76). |
-| Clients | apt, dnf, mvn, pip, npm, terraform, curl without plugins; helm, oras, tofu, cosign, flux through the facade | Nothing to install on clients. One `user:token` pair works across all protocols. |
+| Clients | apt, dnf, mvn, pip, npm, terraform, go, curl without plugins; helm, oras, tofu, cosign, flux through the facade | Nothing to install on clients. One `user:token` pair works across all protocols. |
 
 ## 5. Registry capabilities
 
