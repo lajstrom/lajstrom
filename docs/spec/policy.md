@@ -206,8 +206,9 @@ Every document of a render is stored with the earliest time its decisions hold u
 the deletion of a rule invalidate the `index_cache` of every repo its mask matches (§1.1, a
 group's members included), and the write or deletion of a verdict's rows that of every repo its
 scope matches, in the transaction of the change (index-schema.md, The generation of a repo's
-documents); on a repo with requirements, so do the write and the deletion of a version's
-attachment rows, and a change of the requirements (§11).
+documents), and so does a change of a proxy repo's quarantine (§4) that of the repo; on a repo
+with requirements, so do the write and the deletion of a version's attachment rows, and a change
+of the requirements (§11).
 
 A proxy's document (proxy-and-group.md §7) is rendered from the upstream's document, as
 `proxy_meta` keeps it, and from the versions the repo holds: the core passes the held versions

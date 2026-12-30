@@ -350,10 +350,10 @@ func (s *Repos) Update(ctx context.Context, formatName, name string, req UpdateR
 
 // change applies req to row on w and returns the fields that changed, with their new values,
 // having written them: the repos row; a group's members, which change with it; and, for a
-// proxy whose upstream is renamed, the drop of its cache of the old one; a change of the required
-// attachments, the repo's documents (docs/spec/policy.md §11). Nothing changed writes nothing.
+// proxy whose upstream is renamed, the drop of its cache of the old one; a change of what the
+// policy lists, the repo's documents (listingChanged). Nothing changed writes nothing.
 func (s *Repos) change(ctx context.Context, w index.Writer, row *index.Repo, req UpdateRequest) (map[string]any, error) {
-	required := policy.RequireAttachments(*row)
+	before := *row
 	changed, err := applyUpdate(row, req)
 	if err != nil {
 		return nil, err
@@ -389,7 +389,7 @@ func (s *Repos) change(ctx context.Context, w index.Writer, row *index.Repo, req
 			return nil, err
 		}
 	}
-	if err := requirementsChanged(ctx, w, *row, required); err != nil {
+	if err := listingChanged(ctx, w, before, *row); err != nil {
 		return nil, err
 	}
 	return changed, nil
@@ -407,11 +407,12 @@ func (s *Repos) checkChangedPolicy(row index.Repo, changed map[string]any) error
 	return s.checkRequirements(row)
 }
 
-// requirementsChanged invalidates, on w, the documents of row, and its groups', when its required
-// attachments are no longer before, those it had: they change what the documents list
-// (docs/spec/policy.md §11).
-func requirementsChanged(ctx context.Context, w index.Writer, row index.Repo, before []index.Requirement) error {
-	if reflect.DeepEqual(before, policy.RequireAttachments(row)) {
+// listingChanged invalidates, on w, the documents of row, and its groups', when its policy, which
+// was before's, has other required attachments or another quarantine: they change what the
+// documents list, and until when (docs/spec/policy.md §6.1, §11).
+func listingChanged(ctx context.Context, w index.Writer, before, row index.Repo) error {
+	if policy.Quarantine(before) == policy.Quarantine(row) &&
+		reflect.DeepEqual(policy.RequireAttachments(before), policy.RequireAttachments(row)) {
 		return nil
 	}
 	return w.InvalidateIndexCache(ctx, row.ID, "")

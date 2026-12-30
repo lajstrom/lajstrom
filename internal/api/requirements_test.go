@@ -13,6 +13,7 @@ import (
 	"github.com/lajstrom/lajstrom/internal/attest/attesttest"
 	"github.com/lajstrom/lajstrom/internal/config"
 	"github.com/lajstrom/lajstrom/internal/format"
+	"github.com/lajstrom/lajstrom/internal/index"
 )
 
 // requirementsTrust is a trust of the keys release (SPDX and signatures) and ci (every type).
@@ -158,6 +159,39 @@ func TestRequireAttachmentsInvalidate(t *testing.T) {
 		_, err := s.Update(ctx, "raw", "prod", UpdateRequest{Policy: json.RawMessage(tt.policy)}, Origin{})
 		must(t, err)
 		if moved := gen() > before; moved != tt.moves {
+			t.Errorf("%s: the documents invalidated %v, want %v", tt.policy, moved, tt.moves)
+		}
+	}
+}
+
+// TestQuarantineInvalidate: a change of a proxy repo's quarantine invalidates its documents, which
+// list by it, in the transaction of the change (docs/spec/policy.md §6.1): a document rendered
+// without a quarantine has no time at which it would be rendered again. The same duration spelt
+// another way does not.
+func TestQuarantineInvalidate(t *testing.T) {
+	ctx := t.Context()
+	s := &Repos{Index: newStore(t), Formats: oneOf("npm"), Registries: oneOf("local")}
+	row := index.Repo{Format: "npm", Name: "npmjs", Registry: "local", Prefix: "npm/npmjs", Kind: index.KindProxy,
+		Upstream: json.RawMessage(`{"name": "npmjs"}`)}
+	must(t, s.Index.CreateRepo(ctx, &row))
+	for _, tt := range []struct {
+		policy string
+		moves  bool
+	}{
+		{`{"quarantineNewVersions": "72h"}`, true},
+		{`{"maxFileSize": 1024}`, false},
+		{`{"quarantineNewVersions": "72h0m"}`, false},
+		{`{"quarantineNewVersions": "24h"}`, true},
+		{`{"quarantineNewVersions": null}`, true},
+		{`{"quarantineNewVersions": "0s"}`, false},
+	} {
+		before, err := s.Index.IndexCacheGeneration(ctx, row.ID)
+		must(t, err)
+		_, err = s.Update(ctx, "npm", "npmjs", UpdateRequest{Policy: json.RawMessage(tt.policy)}, Origin{})
+		must(t, err)
+		after, err := s.Index.IndexCacheGeneration(ctx, row.ID)
+		must(t, err)
+		if moved := after > before; moved != tt.moves {
 			t.Errorf("%s: the documents invalidated %v, want %v", tt.policy, moved, tt.moves)
 		}
 	}
