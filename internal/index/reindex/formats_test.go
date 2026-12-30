@@ -22,9 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+
 	"github.com/lajstrom/lajstrom/internal/auth"
 	"github.com/lajstrom/lajstrom/internal/format"
 	"github.com/lajstrom/lajstrom/internal/format/deb"
+	"github.com/lajstrom/lajstrom/internal/format/gomod"
 	"github.com/lajstrom/lajstrom/internal/format/maven"
 	"github.com/lajstrom/lajstrom/internal/format/pypi"
 	"github.com/lajstrom/lajstrom/internal/format/rpm"
@@ -113,9 +117,15 @@ var formatCases = map[string]formatCase{
 			"consul/azurerm/2.0.0-rc.1/consul-azurerm-2.0.0-rc.1.tar.gz"},
 		cached: [][2]string{{"vpc/aws", "versions"}, {"consul/azurerm", "versions"}},
 	},
+	"go": {
+		plugin: gomod.Plugin{}, publish: publishGo, versions: 4,
+		docs: []string{"example.com/lib/@v/list", "example.com/lib/@latest", "example.com/lib/@v/v1.1.0.info", "example.com/lib/@v/v1.1.0.mod",
+			"example.com/lib/@v/v1.1.0.zip", "example.com/!lib/@v/list", "example.com/!lib/@v/v1.1.0.zip", "example.com/lib/v2/@latest", "example.com/lib/v2/@v/v2.0.0-rc.1.zip"},
+		cached: [][2]string{{"example.com/lib", "list"}, {"example.com/Lib", "latest"}, {"example.com/lib/v2", "latest"}},
+	},
 }
 
-// TestRebuildFormats is I-01 for apt, pypi, maven, rpm and terraform on the fake registry: a representative set
+// TestRebuildFormats is I-01 for apt, pypi, maven, rpm, terraform and go on the fake registry: a representative set
 // of each format published through its frontend, the routes over the real ingest pipeline, and
 // one version as oras push and the facade do, a version deleted through the write path; then
 // the derived rows dropped and rebuilt by a run, equal in every column but the ids and
@@ -313,6 +323,31 @@ func (f *frontend) push(t *testing.T, up format.Upload) {
 	must(t, err)
 }
 
+// streamed is b as Build gets a file of the package name that streamed into the registry and is
+// read back, for a plugin that builds from no other: b is pushed to the package's repository.
+func (f *frontend) streamed(t *testing.T, name string, b []byte) format.UploadedFile {
+	t.Helper()
+	pkgPath, err := f.p.EscapeName(name)
+	must(t, err)
+	prov, _ := f.e.providers.Provider(f.e.repo.Registry)
+	rr, err := prov.Repository(t.Context(), profile.RepositoryPath("", f.e.repo.Format, f.e.repo.Name, pkgPath))
+	must(t, err)
+	d := digest.FromBytes(b)
+	must(t, rr.Push(t.Context(), ocispec.Descriptor{Digest: d, Size: int64(len(b))}, bytes.NewReader(b)))
+	in, err := f.p.(format.Streamer).Inspect(f.e.repo, format.StreamUpload{Name: name})
+	must(t, err)
+	_, err = in.Inspector.Write(b)
+	must(t, err)
+	must(t, in.Inspector.Close())
+	return format.UploadedFile{Size: int64(len(b)), Checksums: map[string]string{"sha256": d.Encoded()}, Inspector: in.Inspector,
+		Open: func() (io.ReadCloser, error) { return readerAt{bytes.NewReader(b)}, nil }}
+}
+
+// readerAt is a blob read back, an io.ReaderAt as BlobFetcher's.
+type readerAt struct{ *bytes.Reader }
+
+func (readerAt) Close() error { return nil }
+
 // deleteVersion deletes a version of the package name through the write path, as DELETE
 // /api/v1/repos/…/versions does; on a registry that deletes no manifests the version stays,
 // and f.kept counts it.
@@ -412,6 +447,22 @@ func publishTerraform(t *testing.T, f *frontend) {
 	f.push(t, format.Upload{Files: []format.UploadedFile{file("consul.tar.gz", consul)},
 		Params: map[string]string{terraform.ParamName: "consul/azurerm", terraform.ParamVersion: "2.0.0-rc.1"}})
 	f.deleteVersion(t, "vpc/aws", "1.0.0", "")
+}
+
+// publishGo publishes to a go repo example.com/lib v1.0.0, v1.1.0 and v1.2.0 and
+// example.com/Lib v1.1.0, another module, pushes example.com/lib/v2 v2.0.0-rc.1 as oras push does,
+// then deletes example.com/lib v1.0.0.
+func publishGo(t *testing.T, f *frontend) {
+	for _, v := range []string{"v1.0.0", "v1.1.0", "v1.2.0"} {
+		b, _ := testutil.GoModule(testutil.GoModuleOptions{Version: v})
+		f.do(t, http.MethodPut, "example.com/lib/@v/"+v+".zip", b, http.StatusCreated)
+	}
+	other, _ := testutil.GoModule(testutil.GoModuleOptions{Path: "example.com/Lib", Version: "v1.1.0"})
+	f.do(t, http.MethodPut, "example.com/!lib/@v/v1.1.0.zip", other, http.StatusCreated)
+	v2, _ := testutil.GoModule(testutil.GoModuleOptions{Path: "example.com/lib/v2", Version: "v2.0.0-rc.1"})
+	f.push(t, format.Upload{Files: []format.UploadedFile{f.streamed(t, "example.com/lib/v2", v2)},
+		Params: map[string]string{gomod.ParamName: "example.com/lib/v2", gomod.ParamVersion: "v2.0.0-rc.1"}})
+	f.deleteVersion(t, "example.com/lib", "v1.0.0", "")
 }
 
 // rpmRepodata returns the repodata/repomd.xml of the repo and the documents it lists.
